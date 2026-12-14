@@ -112,7 +112,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": None,  # để mặc định của model: trần thấp + suy luận có thể bị cổng trả HTTP 400 (tính lỗi bài nộp)
+        "max_output_tokens": 400,
         "temperature": 0.0,
         # Ảnh kệ đi qua gemini-decision-1; không cần gửi ảnh chụp trang cho model chat.
         "send_image": False,
@@ -135,7 +135,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:  # noqa: F
         return {
             "model": cheapest_chat_model(),
             "reasoning_effort": "none",
-            "max_output_tokens": None,  # để mặc định của model: trần thấp + suy luận có thể bị cổng trả HTTP 400 (tính lỗi bài nộp)
+            "max_output_tokens": 400,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": sum(r.get("role") == "img" for r in refs) >= _SHELF_MIN_IMAGES,
