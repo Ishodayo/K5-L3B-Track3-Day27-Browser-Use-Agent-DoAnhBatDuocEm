@@ -247,8 +247,70 @@ def _run_agent_step(
     if isinstance(action, dict):
         # Hộp thoại nổi che trang thì đóng trước; gọi thị giác thì luôn kèm nguyên văn mô tả đã đọc.
         action = nam_guard.dismiss_dialog(action, snapshot) or nam_guard.prepare_triage(action, snapshot, ctx)
+    action = _vision_quota(action, ctx)
     nam_guard.record(action, snapshot, ctx)
     return action
+
+
+# Khung chạy cho mỗi màn tối đa 3 lượt nhìn ảnh (cùng một mã bước), lượt thứ 4 làm sập cả phòng.
+_MAX_VISION_PER_SCREEN = 2
+
+
+def _vision_quota(action: dict[str, Any] | None, ctx: StepContext) -> dict[str, Any] | None:
+    if not isinstance(action, dict) or action.get("type") != "visual_triage_shelf":
+        return action
+    memory = ctx.get("memory")
+    if not isinstance(memory, dict):
+        return action
+    used = memory.setdefault("_nam_vision", {})
+    key = str(ctx.get("screen_index", ""))
+    if int(used.get(key, 0)) >= _MAX_VISION_PER_SCREEN:
+        return {"type": "wait", "reason": "đã nhìn ảnh kệ đủ số lần cho phép ở màn này — dùng kết quả đã có"}
+    used[key] = int(used.get(key, 0)) + 1
+    return action
+
+
+# Mỗi bước chỉ được 3 lượt gọi model tính theo mã bước, và khung tự thử lại 1 lượt khi JSON hỏng/bị cắt,
+# nên 1 lần `call_chat` có thể tốn 2 lượt. Lượt thứ 4 bị khung ném `BudgetExceededError` (lỗi hạ tầng) làm sập
+# cả phòng. Hết lượt của riêng bước này thì coi như không có câu trả lời; hết tiền/lượt của cả lượt chạy thì ném tiếp.
+_REPAIR_TOKENS = 1000
+
+
+def _step_cap_hit(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    if name == "StepCallCapError":
+        return True
+    return name == "BudgetExceededError" and "gọi quá" in str(exc) and "Bước" in str(exc)
+
+
+def _call(
+    llm_tools: Mapping[str, Callable[..., Any]],
+    system_prompt: str,
+    text: str,
+    route: Mapping[str, Any],
+    model: str,
+    effort: str,
+    max_tokens: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """1 lần `call_chat`. Trả (hành động | None, lý do: "" / "content" / "cap")."""
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt=system_prompt,
+            user_text=text,
+            model=model,
+            reasoning_effort=effort,
+            max_output_tokens=max_tokens,
+            temperature=route.get("temperature"),
+            send_image=bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
+        )
+    except Exception as exc:
+        if _step_cap_hit(exc):
+            return None, "cap"
+        if type(exc).__name__ != "LLMContentError":
+            raise
+        return None, "content"
+    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    return (dict(parsed), "") if isinstance(parsed, Mapping) else (None, "content")
 
 
 def _ask_once(
@@ -257,23 +319,17 @@ def _ask_once(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Đúng 1 lượt gọi model ở `route` (không tự thử lại)."""
-    try:
-        resp = llm_tools["call_chat"](
-            system_prompt=llm_tools["compose_system_prompt"](route.get("context_id")),
-            user_text=str(ctx.get("compressed_prompt") or ""),
-            model=str(route.get("model") or ""),
-            reasoning_effort=str(route.get("reasoning_effort") or "default"),
-            max_output_tokens=route.get("max_output_tokens"),
-            temperature=route.get("temperature"),
-            send_image=bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
-        )
-    except Exception as exc:
-        if type(exc).__name__ != "LLMContentError":
-            raise
-        return None
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    """Đúng 1 lần `call_chat` ở `route` (khung có thể tự thử lại 1 lượt nếu JSON hỏng)."""
+    action, _ = _call(
+        llm_tools,
+        llm_tools["compose_system_prompt"](route.get("context_id")),
+        str(ctx.get("compressed_prompt") or ""),
+        route,
+        str(route.get("model") or ""),
+        str(route.get("reasoning_effort") or "default"),
+        route.get("max_output_tokens"),
+    )
+    return action
 
 
 def _ask_model(
@@ -284,41 +340,42 @@ def _ask_model(
 ) -> dict[str, Any] | None:
     system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_image = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-
-    def ask(model: str, effort: str, text: str) -> dict[str, Any] | None:
-        try:
-            resp = llm_tools["call_chat"](
-                system_prompt=system_prompt,
-                user_text=text,
-                model=model,
-                reasoning_effort=effort,
-                max_output_tokens=route.get("max_output_tokens"),
-                temperature=route.get("temperature"),
-                send_image=send_image,
-            )
-        except Exception as exc:
-            # Chỉ xử lý lỗi nội dung (JSON hỏng, model từ chối). Lỗi mạng hay hết ngân sách phải ném tiếp.
-            if type(exc).__name__ != "LLMContentError":
-                raise
-            return None
-        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-        return dict(parsed) if isinstance(parsed, Mapping) else None
-
+    memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
     model = str(route.get("model") or "")
-    first = ask(model, str(route.get("reasoning_effort") or "default"), user_text)
+    effort = str(route.get("reasoning_effort") or "default")
+    tokens = route.get("max_output_tokens")
+    if int(memory.get("_nam_bad_json") or 0) >= 2:
+        model = _next_model(model)
+    if memory.get("_nam_bad_json"):
+        # Bước trước model trả JSON hỏng/bị cắt: lần này cho đủ chỗ viết hết JSON ngay từ đầu.
+        effort = "low" if effort not in ("none", "minimal") else effort
+        tokens = max(int(tokens or 0), _REPAIR_TOKENS)
+
+    first, why = _call(llm_tools, system_prompt, user_text, route, model, effort, tokens)
+    if why == "cap":
+        return None
     problem = _find_problem(first, snapshot, route, ctx)
     if not problem:
+        memory.pop("_nam_bad_json", None)
         return first
-
-    note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
-    second = ask(_next_model(model), "low", user_text + note)
+    if why == "content":
+        # JSON hỏng hoặc bị cắt (thường do trần max_output_tokens): hỏi lại cùng model, nới trần chữ.
+        memory["_nam_bad_json"] = int(memory.get("_nam_bad_json") or 0) + 1
+        note = "\n\nCHỈ TRẢ VỀ 1 JSON OBJECT NGẮN (reason dưới 15 từ)."
+        second, why2 = _call(llm_tools, system_prompt, user_text + note, route, model, "low",
+                             max(int(tokens or 0), _REPAIR_TOKENS))
+    else:
+        note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
+        second, why2 = _call(llm_tools, system_prompt, user_text + note, route, _next_model(model), "low", tokens)
+    if second is not None:
+        memory.pop("_nam_bad_json", None)
     return second or first
 
 
 # Lỗi do chính yêu cầu gửi đi (tham số model, prompt quá dài, JSON hỏng...): bắt lại để không văng cả phòng.
-# Lỗi mạng / hết ngân sách (hạ tầng) vẫn ném tiếp cho khung chạy xử lý như quy định.
+# Lỗi mạng / hết ngân sách cả lượt chạy (hạ tầng) vẫn ném tiếp cho khung chạy xử lý như quy định.
 _REQUEST_ERRORS = frozenset({"LLMSubmissionRequestError", "LLMRequestSchemaError", "LLMGraderParamError", "LLMContentError"})
+_WAIT = {"type": "wait", "reason": "bước này model chưa cho câu trả lời dùng được — quan sát lại rồi hỏi lại"}
 
 
 def run_agent_step(
@@ -330,21 +387,25 @@ def run_agent_step(
     """Một bước: đường tắt bằng code ($0), còn lại hỏi model (xem `_run_agent_step`).
 
     Yêu cầu bị cổng model từ chối (HTTP 400 do tham số/prompt) thì hỏi lại 1 lần bằng model rẻ nhất với tham số
-    mặc định; vẫn lỗi hoặc hết lượt gọi của bước thì trả `wait` để quan sát lại, không làm sập phòng.
+    mặc định; vẫn lỗi hoặc hết lượt gọi của riêng bước này thì trả `wait` để quan sát lại, không làm sập phòng.
     """
     try:
-        return _run_agent_step(snapshot, route, ctx, llm_tools)
+        action = _run_agent_step(snapshot, route, ctx, llm_tools)
     except Exception as exc:
+        if _step_cap_hit(exc):
+            return dict(_WAIT)
         if type(exc).__name__ not in _REQUEST_ERRORS:
             raise
+    else:
+        return action if action is not None else dict(_WAIT)
     safe = dict(route)
-    safe.update({"model": _LADDER[0], "reasoning_effort": "default", "max_output_tokens": None})
+    safe.update({"model": _LADDER[0], "reasoning_effort": "default", "max_output_tokens": _REPAIR_TOKENS})
     try:
         action = _ask_once(snapshot, safe, ctx, llm_tools)
     except Exception as exc:
-        if type(exc).__name__ not in _REQUEST_ERRORS | {"StepCallCapError"}:
+        if not _step_cap_hit(exc) and type(exc).__name__ not in _REQUEST_ERRORS:
             raise
         action = None
     if action and not _find_problem(action, snapshot, route, ctx):
         return action
-    return {"type": "wait", "reason": "cổng model từ chối yêu cầu ở bước này — quan sát lại rồi hỏi lại"}
+    return dict(_WAIT)
