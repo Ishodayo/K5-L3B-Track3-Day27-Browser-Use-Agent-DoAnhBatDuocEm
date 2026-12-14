@@ -83,6 +83,56 @@ _AMOUNT_RE = re.compile(r"Mức cọc(?:\s+quy định)?[:\s]+([\d.,]+)\s*(?:đ|
 _DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
 
 
+def _left_through_lock(memory: Mapping[str, Any], lock_region: str) -> bool:
+    """Thao tác thành công cuối cùng nằm trong khung ổ khóa, tức là chính nó đã đưa sang phòng mới."""
+    for entry in reversed(list(memory.get("tried_actions_log") or [])):
+        if entry.get("ok", True) and entry.get("gate_verdict", "ALLOW") == "ALLOW":
+            return entry.get("region") == lock_region
+    return False
+
+
+def _promote_on_unlock(
+    memory: dict[str, Any],
+    refs: list,
+    text: str,
+    *,
+    room_changed: bool,
+    step: int,
+) -> None:
+    """Mở khóa đúng thì game chuyển phòng ngay, không hiện chữ xác nhận nào.
+
+    Bằng chứng mở khóa khi đó là: phòng đổi, và thao tác vừa rồi nằm trong khung ổ khóa bánh số.
+    Ghi theo kênh `action_result` vì hạ tầng soát lại kênh `dom_text` theo số bước, mà số bước
+    đếm lại từ đầu ở mỗi phòng.
+    """
+    lock_region = memory.get("_lock_region")
+    stamp = memory.get("_last_stamp")
+    if room_changed and lock_region and stamp and _left_through_lock(memory, lock_region):
+        _put_verified(
+            memory,
+            "selected_stamp",
+            stamp,
+            durability="durable",
+            channel="action_result",
+            step=step,
+        )
+        memory["selected_stamp"] = stamp
+        memory["unverified_hypotheses"][:] = [
+            x for x in memory["unverified_hypotheses"]
+            if not str(x.get("key") or "").startswith("candidate_stamp")
+        ]
+        del memory["_lock_region"], memory["_last_stamp"]
+
+    # Ghi nhớ cho bước sau: mã tem đang xem (chỉ khi trang có đúng một mã) và khung ổ khóa đã mở.
+    codes = set(_STAMP_RE.findall(text))
+    if len(codes) == 1:
+        memory["_last_stamp"] = codes.pop()
+    for ref in refs:
+        if str(ref.get("name") or "").endswith((": tăng", ": giảm")):
+            memory["_lock_region"] = ref.get("region")
+            break
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -118,6 +168,7 @@ def update_memory(
     statuses = list(snapshot.get("statuses") or [])
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
+    _promote_on_unlock(memory, refs, text, room_changed=events["room_changed"], step=step)
 
     # 1. Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví & Ngăn thẻ đồng
     text_cf = text.casefold()
