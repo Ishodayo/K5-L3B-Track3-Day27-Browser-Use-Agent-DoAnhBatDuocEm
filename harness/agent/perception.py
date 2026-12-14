@@ -34,34 +34,43 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    # Chờ DOM ổn định (hết mutation, không còn aria-busy="true", không còn fetch đang chờ)
+    raw: dict[str, Any] = {}
+    for _ in range(3):
+        wait_dom_settled(page)
+        raw = collect_raw(page, snap_id)
+        if not raw.get("busy") and int(raw.get("pending_fetch") or 0) == 0:
+            break
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+    for it in raw.get("items") or []:
+        raw_opacity = it.get("opacity", 1.0)
+        opacity = float(1.0 if raw_opacity is None else raw_opacity)
+        if opacity < INVISIBLE_OPACITY:
+            continue
+        role = it.get("role", "")
+        name = it.get("accessible_name", "")
+        region = it.get("region", "")
+        fingerprint = it.get("fingerprint") or f"{role}|{name}|{region}"
         refs.append({
             "ref": it["ref"],
-            "role": it["role"],
-            "name": it["accessible_name"],
-            "region": it["region"],
-            "in_dialog": it["in_dialog"],
-            "tag": it["tag"],
-            "input_type": it["input_type"],
-            "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
-            "aria_invalid": it["aria_invalid"],
-            "described_by": it["described_by"],
-            "options": it["options"],
-            "checked": it["checked"],
-            "href": it["href"],
-            "src": it["src"],
-            "opacity": it["opacity"],
-            "bbox": it["bbox"],
-            "fingerprint": it["fingerprint"],
+            "role": role,
+            "name": name,
+            "region": region,
+            "in_dialog": it.get("in_dialog", False),
+            "tag": it.get("tag", ""),
+            "input_type": it.get("input_type", ""),
+            "native_id": it.get("native_id", ""),
+            "autocomplete": it.get("autocomplete", ""),
+            "aria_invalid": bool(it.get("aria_invalid", False)),
+            "described_by": it.get("described_by", ""),
+            "options": list(it.get("options") or []),
+            "checked": it.get("checked"),
+            "href": it.get("href", ""),
+            "src": it.get("src", ""),
+            "opacity": opacity,
+            "bbox": it.get("bbox", {}),
+            "fingerprint": fingerprint,
         })
 
     return {
