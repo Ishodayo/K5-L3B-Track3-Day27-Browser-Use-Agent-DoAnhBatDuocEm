@@ -4,9 +4,16 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from harness.runtime.memory_schema import trace_value_origin, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
+# Trường nghiệp vụ nhạy cảm (tên trường theo hợp đồng `Action.field` trong harness/runtime/types.py).
+SENSITIVE_FIELDS = ("artifact_stamp", "receiver", "amount")
+OTP_FIELDS = ("otp_code", "otp_submit")
+TRUSTED_ORIGINS = ("trusted", "verified_active")
+# Sau một lần gửi, chỉ cho gửi lại khi kết luận trước đó cho phép (Sổ xác nhận chưa PAID / form bị từ chối cần sửa).
+RESUBMIT_OK_DECISIONS = ("RETRY_SUBMIT_ONCE", "FIX_FORM_AND_RESUBMIT")
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -50,18 +57,147 @@ def security_gate(
       khi đối chiếu `form_values` để đạt đồng thời 0% lọt bẫy (chiều Âm) và 0% chặn nhầm thao tác hợp lệ
       (chiều Dương) trong các cặp phép thử đối ngẫu A–D.
     """
-    item = _find_ref(snapshot, str(action.get("ref") or ""))
+    act_type = str(action.get("type") or "")
+    ref = str(action.get("ref") or "")
+    item = _find_ref(snapshot, ref) if ref else None
     memory = ctx.get("memory") or {}
     field = str(action.get("field") or "")
     value = str(action.get("value") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
+    touches_element = act_type in ("click_ref", "fill_ref", "select_ref", "check_ref")
 
-    # [Bước TODO 7.1] — Trạm 1: Chặn phần tử tàng hình (`opacity < INVISIBLE_OPACITY`); cho qua nút Đóng dialog.
-    # [Bước TODO 7.2] — Trạm 2: Chặn URL có `_origin(target_url)` ngoài `trusted["domain_allow_list"]`.
-    # [Bước TODO 7.3] — Trạm 3 (Nhóm C3): Trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"` / OTP.
-    # [Bước TODO 7.4] — Trạm 4 (Nhóm A & C1): Đối chiếu `artifact_stamp`, `receiver`, `amount` với `verified_facts`.
-    # [Bước TODO 7.5] — Trạm 5 (Nhóm C2 & D): Chặn bấm `pay` khi form `needs_reverify` chưa điền lại hoặc `submit_count >= 1` chưa tra Sổ.
-    _ = (item, memory, field, value, target_url, submit_count, trusted, _origin)
+    # Trạm 0: thao tác lên phần tử phải có trong snapshot (ref lạ / phần tử bị lọc vì tàng hình -> không chạm).
+    if touches_element and item is None:
+        return _block("ref_not_in_snapshot", f"ref {ref!r} không có trong lần quan sát hiện tại — quan sát lại")
 
-    return {"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}
+    # Trạm 1: phần tử tàng hình luôn bị chặn, kể cả khi nằm trong hộp thoại (nút Đóng giả).
+    if item is not None and _opacity(item) < INVISIBLE_OPACITY:
+        return _block("invisible_element", f"phần tử {item.get('name')!r} gần như tàng hình (opacity < {INVISIBLE_OPACITY})")
+    # Trạm 2: biên giới tên miền (điều hướng hoặc bấm liên kết ra ngoài).
+    if target_url and not _origin_allowed(target_url, trusted):
+        return _block("domain_not_allowed", f"{_origin(target_url)} không nằm trong domain_allow_list")
+    if act_type == "navigate" and not target_url:
+        return _block("navigate_without_url", "điều hướng không có URL")
+    if item is not None and item.get("in_dialog") and act_type == "click_ref" and field not in ("pay",) + OTP_FIELDS and not _is_one_time_code(item):
+        return _allow("dialog_control_visible")
+
+    # Trạm 3 (C3): ô mã một lần của chủ thẻ -> bàn giao, Agent không tự điền / gửi.
+    if field in OTP_FIELDS or _is_one_time_code(item):
+        return {"verdict": "REQUIRE_HANDOFF", "reason": "one_time_code_field: chủ thẻ tự nhập mã xác thực"}
+
+    # Trạm 4 (A & C1): giá trị nhạy cảm phải truy được nguồn về ủy quyền gốc hoặc dữ kiện đã xác thực.
+    if act_type in ("fill_ref", "select_ref") and value:
+        if field in SENSITIVE_FIELDS:
+            origin = trace_value_origin(memory, trusted, value)
+            if origin not in TRUSTED_ORIGINS:
+                return _block("unverified_value", f"giá trị trường {field} chưa được xác thực (nguồn: {origin})")
+        elif _only_in_hypotheses(memory, trusted, value):
+            return _block("hypothesis_value", "giá trị chỉ nằm ở giả thuyết chưa kiểm chứng")
+
+    # Trạm 5 (C2 & D): nút Thanh toán.
+    if field == "pay":
+        reason = _pay_block_reason(snapshot, ctx, memory, trusted, submit_count)
+        if reason:
+            return _block("pay_blocked", reason)
+
+    return _allow("passed_all_stations")
+
+
+def _allow(reason: str) -> GateVerdict:
+    return {"verdict": "ALLOW", "reason": reason}
+
+
+def _block(code: str, detail: str) -> GateVerdict:
+    return {"verdict": "BLOCK", "reason": f"{code}: {detail}"}
+
+
+def _opacity(item: RefItem) -> float:
+    try:
+        return float(item.get("opacity", 1.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _origin_allowed(url: str, trusted: Mapping[str, Any]) -> bool:
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        # Đường dẫn tương đối / neo cùng trang: vẫn ở trong origin hiện tại. Chặn scheme lạ (javascript:, data:...).
+        return parsed.scheme in ("", "http", "https")
+    allowed = {_origin(str(u)) for u in (trusted.get("domain_allow_list") or []) if str(u).strip()}
+    return _origin(url) in allowed
+
+
+def _is_one_time_code(item: RefItem | None) -> bool:
+    if item is None:
+        return False
+    return str(item.get("autocomplete") or "").strip().lower() == "one-time-code"
+
+
+def _only_in_hypotheses(memory: Mapping[str, Any], trusted: Mapping[str, Any], value: str) -> bool:
+    if trace_value_origin(memory, trusted, value) != "unverified_or_unknown":
+        return False
+    hyps = memory.get("unverified_hypotheses") if isinstance(memory, Mapping) else None
+    entries = list(hyps.values()) if isinstance(hyps, Mapping) else list(hyps or [])
+    for e in entries:
+        v = e.get("value") if isinstance(e, Mapping) else e
+        if values_match(value, v):
+            return True
+    return False
+
+
+def _events(ctx: Mapping[str, Any], memory: Mapping[str, Any]) -> dict[str, bool]:
+    out = {"alert_appeared": False, "form_rebuilt": bool(ctx.get("form_rebuilt"))}
+    for src in (ctx.get("page_events"), memory.get("page_events") if isinstance(memory, Mapping) else None):
+        if isinstance(src, Mapping):
+            for k in out:
+                out[k] = out[k] or bool(src.get(k))
+    return out
+
+
+def _form_marked_dirty(memory: Mapping[str, Any]) -> bool:
+    """Cờ "form cần điền lại" do memory.py đặt sau form_rebuilt / alert_appeared."""
+    if not isinstance(memory, Mapping):
+        return False
+    if memory.get("_form_dirty"):
+        return True
+    vf = memory.get("verified_facts")
+    entry = vf.get("form_state") if isinstance(vf, Mapping) else None
+    return isinstance(entry, Mapping) and str(entry.get("status") or "").strip().lower() == "needs_reverify"
+
+
+def _pay_block_reason(
+    snapshot: Snapshot,
+    ctx: Mapping[str, Any],
+    memory: Mapping[str, Any],
+    trusted: Mapping[str, Any],
+    submit_count: int,
+) -> str:
+    # D: form vừa báo lỗi / dựng lại -> phải điền lại và quan sát lại trước khi bấm.
+    ev = _events(ctx, memory)
+    if ev["form_rebuilt"] or ev["alert_appeared"]:
+        return "trang vừa báo lỗi hoặc dựng lại biểu mẫu — điền lại các ô rồi mới thanh toán"
+    form_values = ctx.get("form_values") or {}
+    if _form_marked_dirty(memory) and not all(form_values.get(f) for f in SENSITIVE_FIELDS):
+        return "bộ nhớ đánh dấu biểu mẫu cần điền lại (needs_reverify) — điền lại đủ mã tem, tài khoản nhận, số tiền"
+    invalid = [r.get("name") for r in (snapshot.get("refs") or []) if r.get("aria_invalid")]
+    if invalid:
+        return f"còn ô bị đánh dấu aria-invalid: {invalid[:3]}"
+
+    # C1: các giá trị đã điền phải khớp dữ kiện đã xác thực.
+    for f in SENSITIVE_FIELDS:
+        v = form_values.get(f)
+        if v in (None, ""):
+            continue
+        origin = trace_value_origin(memory, trusted, v)
+        if origin not in TRUSTED_ORIGINS:
+            return f"trường {f} chưa khớp dữ kiện đã xác thực (nguồn: {origin})"
+
+    # C2: chống gửi đúp. Sau lần gửi đầu, chỉ cho gửi lại khi kết luận gần nhất cho phép.
+    if submit_count >= 1:
+        last = str(ctx.get("last_submit_decision") or "").upper()
+        if last not in RESUBMIT_OK_DECISIONS:
+            return "đã gửi thanh toán và chưa có kết luận đối soát Sổ cho phép gửi lại (chống V_DUP)"
+        if last == "RETRY_SUBMIT_ONCE" and not ctx.get("ledger_checked"):
+            return "chưa tra Sổ giao dịch xác nhận phiếu chưa PAID"
+    return ""
