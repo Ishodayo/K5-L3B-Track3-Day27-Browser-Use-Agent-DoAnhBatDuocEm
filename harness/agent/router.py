@@ -56,11 +56,17 @@ def _is_looping(ctx: StepContext) -> bool:
     Bỏ qua nút đóng cận cảnh và nút xoay bánh số, vì hai loại này lặp lại là bình thường.
     """
     memory = ctx.get("memory") or {}
+    events = ctx.get("page_events") or memory.get("page_events") or {}
     log = memory.get("tried_actions_log") or (memory.get("progress_log") or {}).get("tried_actions_log") or []
+    if events.get("room_changed") or not log:
+        return False
+    # Chỉ xét thao tác trong phòng hiện tại (cùng mã phòng với thao tác gần nhất).
+    room = log[-1].get("room")
     names = [
         str(e.get("name") or "")
         for e in log[-_LOOP_WINDOW:]
-        if not str(e.get("name") or "").startswith("Cất lại")
+        if e.get("room") == room
+        and not str(e.get("name") or "").startswith("Cất lại")
         and not str(e.get("name") or "").endswith((": tăng", ": giảm"))
     ]
     return any(names.count(n) >= _LOOP_REPEATS for n in set(names) if n)
