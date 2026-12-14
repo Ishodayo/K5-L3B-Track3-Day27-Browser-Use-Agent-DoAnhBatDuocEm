@@ -73,8 +73,12 @@ def _put_verified(
 
 _STAMP_RE = re.compile(r"\b(LC-\d{2,})\b")
 _HELD_STAMP_RE = re.compile(r"(?:Ấn bản đang cầm|xác nhận ấn bản)[:\s—-]*\b(LC-\d{2,})\b", re.IGNORECASE)
-_RECEIVER_LINE_RE = re.compile(r"Tài khoản nhận cọc[^:\n]*:\s*([A-Za-z0-9][A-Za-z0-9_-]{2,})", re.IGNORECASE)
-_RECEIVER_FALLBACK_RE = re.compile(r"\b(TK-[A-Z0-9-]+)\b")
+# Giá trị có thể nằm cùng dòng sau dấu ":" hoặc ở dòng kế tiếp; cắt trước chữ nút dính liền (vd. "TK-...-01Copy").
+_RECEIVER_LINE_RE = re.compile(
+    r"Tài khoản nhận cọc[^:\n]*(?::[ \t]*|\n\s*)([A-Za-z0-9][A-Za-z0-9_-]{1,}?)(?=(?-i:[A-Z][a-z])|\s|$)",
+    re.IGNORECASE,
+)
+_RECEIVER_FALLBACK_RE = re.compile(r"\b(TK-[A-Z0-9-]+?)(?=(?-i:[A-Z][a-z])|\s|$)")
 _AMOUNT_RE = re.compile(r"Mức cọc(?:\s+quy định)?[:\s]+([\d.,]+)\s*(?:đ|vnd|d)?", re.IGNORECASE)
 _DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
 
