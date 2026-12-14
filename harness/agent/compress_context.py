@@ -109,4 +109,11 @@ def compress_context(
         count=1,
         flags=re.DOTALL,
     )
+    out = re.sub(
+        r"(<room_context>\n)(.*?)(\n</room_context>)",
+        lambda m: m.group(1) + _slim_text(m.group(2), names, has_wheels) + m.group(3),
+        out,
+        count=1,
+        flags=re.DOTALL,
+    )
     return out

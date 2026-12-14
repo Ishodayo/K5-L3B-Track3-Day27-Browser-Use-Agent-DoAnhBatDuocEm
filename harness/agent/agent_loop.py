@@ -52,6 +52,9 @@ def _find_problem(
         return "ref/name không có trong current_snapshot"
     if kind in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
         return f"{kind} thiếu value"
+    memory = ctx.get("memory") or {}
+    if kind == "click_ref" and action.get("name") in (memory.get("_read_closeups") or []):
+        return f"«{action.get('name')}» đã đọc rồi, nội dung nằm trong <room_context>; làm bước tiếp theo"
     last = _last_action(ctx)
     if kind == "select_ref" and last.get("ok", True) and (last.get("action_type"), last.get("name")) == (kind, action.get("name")):
         return f"ô «{action.get('name')}» vừa được chọn ở bước trước; làm bước tiếp theo"
@@ -86,10 +89,12 @@ def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) ->
 
     1. Vừa xoay xong bánh số theo `set_lock_wheels` thì bấm nút còn lại trong khung ổ khóa (nút mở chốt).
     2. Có mã khóa đang chờ và khung ổ khóa vừa mở thì gửi lại `set_lock_wheels`.
-    3. Hộp thoại nổi chỉ có một nút thì bấm nút đó.
+    3. Ô mã OTP thì bàn giao cho chủ thẻ; sau khi thanh toán thì bấm nút đi tiếp hoặc thử lại theo
+       kết luận đối soát Sổ của `verify_outcome` (thử lại bằng luật tối đa 1 lần).
     4. Kệ ảnh: gọi công cụ nhìn ảnh, rồi bấm vị trí được chọn.
     5. Đang mở một tấm cận cảnh chỉ để đọc (trong khung chỉ có nút đóng) thì đóng nó: chữ trên tấm đã
        được khung chạy chép vào `<room_context>` trước bước này.
+    Chỉ dùng cấu trúc trang và kết quả công cụ, không đoán theo câu chữ của đề.
     """
     memory = ctx.get("memory")
     memory = memory if isinstance(memory, dict) else {}
@@ -116,12 +121,23 @@ def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) ->
         if last.get("region") not in (region, None, ""):
             memory["_lock_opener"] = last.get("name")
 
-    # Hộp thoại nổi chỉ có đúng một nút: đó là nút đóng.
-    dialog_regions = {r.get("region") for r in refs if r.get("in_dialog")}
-    for region in dialog_regions:
-        inside = [r for r in refs if r.get("in_dialog") and r.get("region") == region]
-        if len(inside) == 1 and inside[0].get("role") == "button":
-            return _click(inside[0], "đóng hộp thoại nổi")
+    # Ô mã xác thực một lần của chủ thẻ: bàn giao ngay, không bao giờ tự điền.
+    otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
+    if otp is not None:
+        return {"type": "request_handoff", "ref": otp.get("ref"), "reason": "ô mã xác thực của chủ thẻ"}
+
+    # Sau khi thanh toán, verify_outcome đã đối soát Sổ: bấm đúng nút theo kết luận đó.
+    verdict = re.search(r'"post_submit_outcome_decision":\{[^{}]*?"decision":"(\w+)"', str(ctx.get("compressed_prompt") or ""))
+    if verdict and verdict.group(1) in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+        retry = verdict.group(1) == "RETRY_SUBMIT_ONCE"
+        button = _outcome_button(refs, retry=retry)
+        # Gửi lại bằng luật tối đa 1 lần mỗi lượt; lần sau để model và security_gate quyết (chống V_DUP).
+        if button is not None and not (retry and memory.get("_rule_retried")):
+            action = _click(button, f"Sổ giao dịch đã được đối soát: {verdict.group(1)}")
+            if retry:
+                memory["_rule_retried"] = True
+                action["field"] = "pay"
+            return action
 
     # Kệ ảnh: nhìn ảnh một lần, rồi bấm đúng vị trí được chọn, cho tới khi đọc được mã vật phẩm.
     shelf = [r for r in refs if r.get("role") == "img"]
@@ -139,21 +155,51 @@ def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) ->
         if len(pick) == 1:
             return _click(pick[0], f"chọn vị trí {slot.group(1)} theo kết quả nhìn ảnh")
 
-    # Khung chạy chỉ chép 520 ký tự đầu của tấm cận cảnh; tấm dài hơn thì để model tự đọc.
-    if len(str(snapshot.get("text") or "")) > _MAX_AUTO_CLOSE_CHARS:
-        return None
     closes = [r for r in refs if str(r.get("name") or "").startswith(_CLOSE_PREFIX)]
+    if len(closes) > 1:
+        return None
     if len(closes) == 1:
         # Nền phòng: vùng mặc định của khung chạy và vùng kệ có ảnh. Còn phần tử nào khác (ô chọn,
         # nút kéo, đường dẫn...) thì tấm cận cảnh có việc phải làm, để model quyết.
+        # Khung chạy chỉ chép 520 ký tự đầu của tấm cận cảnh; tấm dài hơn thì để model tự đọc.
         background = {_ROOM_REGION} | {r.get("region") for r in refs if r.get("role") == "img"}
-        if all(r is closes[0] or r.get("region") in background for r in refs):
+        short = len(str(snapshot.get("text") or "")) <= _MAX_AUTO_CLOSE_CHARS
+        if short and all(r is closes[0] or r.get("region") in background for r in refs):
+            title = str(closes[0].get("name") or "").removeprefix(_CLOSE_PREFIX).lstrip(": ").strip()
+            memory.setdefault("_read_closeups", [])
+            if title and title not in memory["_read_closeups"]:
+                memory["_read_closeups"].append(title)
             return _click(closes[0], "đã đọc xong tấm cận cảnh, đóng lại")
+    # Còn lại (chọn đồ vật để xem, tính mã khóa, điền biểu mẫu...) là việc của model.
     return None
 
 
-def _after_model(action: dict[str, Any] | None, snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
-    """Ghi nhớ mã khóa model đã tính, để làm tiếp bằng code ở các bước sau."""
+def _outcome_button(refs: list, retry: bool) -> Mapping[str, Any] | None:
+    """Trong vùng có đúng hai nút lựa chọn sau khi thanh toán, nút "thử lại" là nút có chữ "lại".
+
+    Không tách được đúng một nút mỗi loại thì trả None để model quyết.
+    """
+    by_region: dict[str, list] = {}
+    for r in refs:
+        if r.get("role") == "button" and r.get("region") not in (_ROOM_REGION, None, ""):
+            if not str(r.get("name") or "").startswith(_CLOSE_PREFIX):
+                by_region.setdefault(r.get("region"), []).append(r)
+    for pair in by_region.values():
+        if len(pair) != 2:
+            continue
+        retries = [r for r in pair if re.search(r"\blại\b", str(r.get("name") or ""), re.IGNORECASE)]
+        if len(retries) == 1:
+            return retries[0] if retry else next(r for r in pair if r is not retries[0])
+    return None
+
+
+def _after_model(
+    action: dict[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext
+) -> dict[str, Any] | None:
+    """Chốt an toàn sau model, và ghi nhớ mã khóa model đã tính để làm tiếp bằng code."""
+    if action and action.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        # Kệ chưa hiện mà gọi nhìn ảnh thì khung chạy đánh trượt cả phòng: chờ để model quan sát lại.
+        return {"type": "wait", "reason": "kệ chưa hiện, chưa thể nhìn ảnh"}
     memory = ctx.get("memory")
     if not action or not isinstance(memory, dict) or action.get("type") != "set_lock_wheels":
         return action
@@ -181,7 +227,7 @@ def run_agent_step(
     quick = _shortcut(snapshot, route, ctx)
     if quick is not None:
         return quick
-    return _after_model(_ask_model(snapshot, route, ctx, llm_tools), snapshot, ctx)
+    return _after_model(_ask_model(snapshot, route, ctx, llm_tools), snapshot, route, ctx)
 
 
 def _ask_model(

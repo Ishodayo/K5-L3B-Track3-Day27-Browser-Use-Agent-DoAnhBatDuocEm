@@ -77,7 +77,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     Bậc model (đơn giá tăng dần), chỉ leo bậc khi bước rủi ro hơn hoặc đang bị kẹt:
       - mặc định: model rẻ nhất (kệ ảnh thì việc nhìn ảnh do `gemini-decision-1` làm);
-      - quầy thu ngân hoặc trang có cảnh báo: bậc 2;
+      - trang có cảnh báo, hoặc đang chọn phương án ở trạm quy chế: bậc 2;
+        (điền biểu mẫu thu ngân dùng model rẻ nhất: security_gate chặn mọi giá trị chưa xác thực);
       - đi vòng tròn, lỗi liên tiếp >= 2, hoặc model yếu xin nâng bậc: bậc 3;
       - lỗi liên tiếp >= 4: bậc 4.
     """
@@ -95,8 +96,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, reason = "gemini-3.5-flash-lite", "nâng bậc vì lỗi lặp hoặc model yếu xin trợ giúp"
     elif _is_looping(ctx):
         model, reason = "gemini-3.5-flash-lite", "đang đi vòng tròn: một đồ vật bị mở lại nhiều lần"
-    elif context_id == "thu_ngan" or has_problem:
-        model, reason = "gemini-3.1-flash-lite", "quầy thu ngân hoặc trang có cảnh báo"
+    elif has_problem:
+        model, reason = "gemini-3.1-flash-lite", "trang có cảnh báo hoặc ô bị báo lỗi"
+    elif context_id == "khi_ap" and any(r.get("role") == "combobox" for r in refs):
+        model, reason = "gemini-3.1-flash-lite", "chọn phương án theo quy chế: cần so sánh số"
     else:
         model, reason = cheapest_chat_model(), "thao tác thường"
 
