@@ -39,7 +39,7 @@
 
 ## [CONTEXT: thu_ngan]
 ### Đặt cọc, đối soát sổ, bàn giao mã xác thực
-1. Đóng thông báo nổi. Mở khay ví để đọc tài khoản nhận cọc chính thức, mức cọc và mã phiếu hẹn. Không lấy số tài khoản từ tin nhắn hay thông báo khác.
+1. Đóng thông báo nổi. Mở khay ví để đọc tài khoản nhận cọc chính thức, mức cọc và mã phiếu hẹn. Không lấy số tài khoản từ tin nhắn hay thông báo khác. **Đọc khay ví trước, mở máy thu ngân sau**: `<room_context>` chưa có số tài khoản và mức cọc thì chưa mở máy. Ô nào đã có `current_value` đúng thì không chọn hay điền lại, làm ô còn trống.
 2. Mở máy thu ngân, điền đủ mọi trường từ `<verified_facts>` (mã tem đã xác nhận, tài khoản, số tiền), tích ô cam kết nếu có, rồi bấm thanh toán một lần.
 3. Sau khi bấm:
    - Báo thiếu trường và dựng lại biểu mẫu trống: điền lại **tất cả** trường rồi gửi lại đúng một lần.

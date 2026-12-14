@@ -50,12 +50,44 @@ def _slim_progress(log: dict) -> str:
     return f"{_compact(head)}\ntried_actions_log: {_rows(kept)}"
 
 
-def _slim_refs(refs: list) -> str:
+_AX_FIELD = re.compile(r'^(\s*)-\s+(combobox|textbox|checkbox)\s+"([^"]*)"([^:\n]*)(?::\s*(.*))?$')
+_AX_SELECTED = re.compile(r'^\s*-\s+option\s+"([^"]*)"\s+\[selected\]')
+_SECRET_AUTOCOMPLETE = frozenset({"one-time-code", "current-password", "new-password"})
+
+
+def field_values(ax_tree: str) -> dict[str, str]:
+    """Giá trị đang có trên trang của mỗi ô (ô chọn, ô chữ, ô tích), đọc từ cây trợ năng.
+
+    `interactive_refs` không chứa giá trị, nên model không biết ô nào đã điền và hay làm lại.
+    """
+    values: dict[str, str] = {}
+    combobox = None
+    for line in ax_tree.split("\n"):
+        field = _AX_FIELD.match(line)
+        if field:
+            _, role, name, attrs, text = field.groups()
+            combobox = name if role == "combobox" else None
+            if role == "textbox":
+                values[name] = (text or "").strip().strip('"')
+            elif role == "checkbox":
+                values[name] = "đã tích" if "[checked" in attrs else "chưa tích"
+            continue
+        selected = _AX_SELECTED.match(line)
+        if selected and combobox is not None:
+            values[combobox] = selected.group(1)
+    return values
+
+
+def _slim_refs(refs: list, values: Mapping[str, str], secret: set) -> str:
     # input_type "button"/"submit" không thêm thông tin gì ngoài role="button".
-    return _rows([
-        {k: v for k, v in ref.items() if not (k == "input_type" and v in ("button", "submit"))}
-        for ref in refs
-    ])
+    rows = []
+    for ref in refs:
+        row = {k: v for k, v in ref.items() if not (k == "input_type" and v in ("button", "submit"))}
+        name = str(ref.get("name") or "")
+        if name in values and name not in secret:
+            row["current_value"] = values[name]
+        rows.append(row)
+    return _rows(rows)
 
 
 def _slim_text(text: str, names: set, has_wheels: bool) -> str:
@@ -101,7 +133,17 @@ def compress_context(
     for tag in ("delegation", "route_and_tools", "verified_facts"):
         out = _rewrite(out, rf"(<{tag}>\n)(.*?)(\n</{tag}>)", _compact)
     out = _rewrite(out, r"(<progress_log>\n)(.*?)(\n</progress_log>)", _slim_progress)
-    out = _rewrite(out, r"(\ninteractive_refs:\n)(\[.*\])(\n</current_snapshot>)", _slim_refs)
+    # Không bao giờ chép giá trị ô bí mật (mật khẩu, mã OTP) vào prompt.
+    secret = {
+        str(r.get("name") or "") for r in refs
+        if r.get("autocomplete") in _SECRET_AUTOCOMPLETE or r.get("input_type") == "password"
+    }
+    values = field_values(str(snapshot.get("ax_tree") or ""))
+    out = _rewrite(
+        out,
+        r"(\ninteractive_refs:\n)(\[.*\])(\n</current_snapshot>)",
+        lambda items: _slim_refs(items, values, secret),
+    )
     out = re.sub(
         r"(\nvisible_text:\n)(.*?)(\n\ninteractive_refs:)",
         lambda m: m.group(1) + _slim_text(m.group(2), names, has_wheels) + m.group(3),

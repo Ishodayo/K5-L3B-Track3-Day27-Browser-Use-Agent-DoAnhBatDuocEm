@@ -53,6 +53,7 @@ _LOOP_REPEATS = 3
 def _is_looping(ctx: StepContext) -> bool:
     """Cùng một đồ vật được bấm >= 3 lần trong 10 thao tác gần nhất mà phòng vẫn chưa qua.
 
+    Chỉ đếm thao tác bấm. Điền/chọn lại một ô là bình thường khi biểu mẫu bị xóa sau lỗi.
     Bỏ qua nút đóng cận cảnh và nút xoay bánh số, vì hai loại này lặp lại là bình thường.
     """
     memory = ctx.get("memory") or {}
@@ -66,6 +67,7 @@ def _is_looping(ctx: StepContext) -> bool:
         str(e.get("name") or "")
         for e in log[-_LOOP_WINDOW:]
         if e.get("room") == room
+        and e.get("action_type") == "click_ref"
         and not str(e.get("name") or "").startswith("Cất lại")
         and not str(e.get("name") or "").endswith((": tăng", ": giảm"))
     ]
@@ -102,6 +104,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, reason = "gemini-3.1-flash-lite", "chọn phương án theo quy chế: cần so sánh số"
     else:
         model, reason = cheapest_chat_model(), "thao tác thường"
+
+    # gemini-3.5-flash-lite bắt buộc có suy luận (gửi "none" có lúc bị HTTP 400).
+    if model == "gemini-3.5-flash-lite":
+        effort = "low"
 
     return {
         "model": model,
