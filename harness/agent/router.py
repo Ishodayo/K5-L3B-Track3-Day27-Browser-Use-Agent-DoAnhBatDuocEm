@@ -121,3 +121,25 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "subgoal": context_id or "tham_do",
         "reason": reason,
     }
+
+
+_select_model_impl = select_model
+
+
+def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:  # noqa: F811
+    """Chốt chống văng: lỗi bất ngờ khi định tuyến thì dùng model rẻ nhất, vẫn bật thị giác nếu có kệ ảnh."""
+    try:
+        return _select_model_impl(snapshot, ctx)
+    except Exception:  # noqa: BLE001
+        refs = snapshot.get("refs") or [] if isinstance(snapshot, dict) else []
+        return {
+            "model": cheapest_chat_model(),
+            "reasoning_effort": "none",
+            "max_output_tokens": 400,
+            "temperature": 0.0,
+            "send_image": False,
+            "use_visual_decision": sum(r.get("role") == "img" for r in refs) >= _SHELF_MIN_IMAGES,
+            "context_id": None,
+            "subgoal": "tham_do",
+            "reason": "định tuyến dự phòng sau lỗi",
+        }

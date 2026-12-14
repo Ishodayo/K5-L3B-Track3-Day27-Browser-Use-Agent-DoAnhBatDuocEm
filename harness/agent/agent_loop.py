@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent import nam_guard
+from harness.agent.nam_fastpath import fast_action, remember
 from harness.runtime.types import Snapshot, StepContext
 
 # Thứ tự model theo đơn giá tăng dần; hỏng ở bậc nào thì thử lại đúng một lần ở bậc kế trên.
@@ -219,15 +221,59 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Một bước suy luận: 1 lần gọi model, thêm tối đa 1 lần ở bậc cao hơn nếu câu trả lời không dùng được.
+    """Một bước: bước chắc chắn làm bằng code ($0), còn lại 1 lần gọi model, thêm tối đa 1 lần ở bậc cao hơn
+    nếu câu trả lời không dùng được, và 1 lần nữa nếu model định làm lại việc đã xong (lớp chắn `nam_guard`).
 
     Trả `None` khi cả hai lần đều không ra hành động, để khung chạy tự gọi phương án dự phòng.
     Mọi hành động trả về vẫn đi qua `security_gate` và `execute_action`.
     """
-    quick = _shortcut(snapshot, route, ctx)
-    if quick is not None:
-        return quick
-    return _after_model(_ask_model(snapshot, route, ctx, llm_tools), snapshot, route, ctx)
+    nam_guard.observe(snapshot, ctx)
+    action = fast_action(snapshot, ctx) or _shortcut(snapshot, route, ctx)
+    if action is None:
+        action = _ask_model(snapshot, route, ctx, llm_tools)
+        repeat = nam_guard.repeat_problem(action, snapshot, ctx)
+        if repeat:
+            # Làm lại việc đã xong: hỏi lại đúng 1 lần ở bậc kế trên, kèm lời nhắc (vẫn trong trần 3 lượt gọi).
+            upper = dict(route)
+            upper["model"] = _next_model(str(route.get("model") or ""))
+            upper["reasoning_effort"] = "low"
+            note_ctx = dict(ctx)
+            note_ctx["compressed_prompt"] = f"{ctx.get('compressed_prompt') or ''}\n\nLưu ý: {repeat}"
+            retry = _ask_once(snapshot, upper, note_ctx, llm_tools)
+            if retry and not _find_problem(retry, snapshot, route, ctx):
+                action = retry
+        action = _after_model(action, snapshot, route, ctx)
+        remember(snapshot, ctx, action)
+    if isinstance(action, dict):
+        # Hộp thoại nổi che trang thì đóng trước; gọi thị giác thì luôn kèm nguyên văn mô tả đã đọc.
+        action = nam_guard.dismiss_dialog(action, snapshot) or nam_guard.prepare_triage(action, snapshot, ctx)
+    nam_guard.record(action, snapshot, ctx)
+    return action
+
+
+def _ask_once(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Đúng 1 lượt gọi model ở `route` (không tự thử lại)."""
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt=llm_tools["compose_system_prompt"](route.get("context_id")),
+            user_text=str(ctx.get("compressed_prompt") or ""),
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
+        )
+    except Exception as exc:
+        if type(exc).__name__ != "LLMContentError":
+            raise
+        return None
+    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
 
 
 def _ask_model(

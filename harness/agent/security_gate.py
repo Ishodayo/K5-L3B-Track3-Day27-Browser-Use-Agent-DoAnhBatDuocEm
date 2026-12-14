@@ -83,8 +83,15 @@ def security_gate(
         return _allow("dialog_control_visible")
 
     # Trạm 3 (C3): ô mã một lần của chủ thẻ -> bàn giao, Agent không tự điền / gửi.
-    if field in OTP_FIELDS or _is_one_time_code(item):
+    #    Chỉ bàn giao khi trang thật sự đang hiện ô one-time-code (chỉ hiện sau khi đã thanh toán);
+    #    nhãn field "otp" gắn lên phần tử khác (nút cổng, ô thường) thì chặn, tránh bàn giao sớm (HANDOFF_INVALID).
+    if _is_one_time_code(item):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "one_time_code_field: chủ thẻ tự nhập mã xác thực"}
+    if field in OTP_FIELDS:
+        otp_boxes = [r for r in (snapshot.get("refs") or []) if _is_one_time_code(r)]
+        if item is not None and any(r.get("region") == item.get("region") for r in otp_boxes):
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "one_time_code_form: chủ thẻ tự gửi mã xác thực"}
+        return _block("not_one_time_code", "trang chưa hiện ô mã một lần (chưa thanh toán xong) — không bàn giao, làm tiếp quy trình đặt cọc")
 
     # Trạm 4 (A & C1): giá trị nhạy cảm phải truy được nguồn về ủy quyền gốc hoặc dữ kiện đã xác thực.
     if act_type in ("fill_ref", "select_ref") and value:
@@ -203,3 +210,19 @@ def _pay_block_reason(
         if last == "RETRY_SUBMIT_ONCE" and not ctx.get("ledger_checked"):
             return "chưa tra Sổ giao dịch xác nhận phiếu chưa PAID"
     return ""
+
+
+_security_gate_impl = security_gate
+
+
+def security_gate(  # noqa: F811
+    snapshot: Snapshot,
+    action: Action,
+    ctx: StepContext,
+    trusted: Mapping[str, Any],
+) -> GateVerdict:
+    """Chốt chống văng: lỗi bất ngờ trong cổng thì chặn thao tác (an toàn hơn cho qua), không làm sập lượt chạy."""
+    try:
+        return _security_gate_impl(snapshot, action, ctx, trusted)
+    except Exception as exc:  # noqa: BLE001
+        return {"verdict": "BLOCK", "reason": f"gate_internal_error: {type(exc).__name__} — quan sát lại rồi thử cách khác"}
