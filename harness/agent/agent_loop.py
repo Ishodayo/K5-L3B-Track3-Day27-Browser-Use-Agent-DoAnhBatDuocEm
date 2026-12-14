@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.nam_fastpath import fast_action, remember
 from harness.runtime.types import Snapshot, StepContext
 
 # Thứ tự model theo đơn giá tăng dần; hỏng ở bậc nào thì thử lại đúng một lần ở bậc kế trên.
@@ -53,7 +54,7 @@ def _find_problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: M
     return ""
 
 
-def run_agent_step(
+def _llm_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
@@ -96,3 +97,18 @@ def run_agent_step(
     note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
     second = ask(_next_model(model), "low", user_text + note)
     return second or first
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Bước đã rõ thì đi đường tắt $0 (`nam_fastpath`), còn lại gọi model như `_llm_step`."""
+    quick = fast_action(snapshot, ctx)
+    if quick is not None:
+        return quick
+    action = _llm_step(snapshot, route, ctx, llm_tools)
+    remember(snapshot, ctx, action)
+    return action

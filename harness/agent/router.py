@@ -67,12 +67,11 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, effort, reason = "gemini-4-hydrogen", "low", "kẹt lâu: lỗi liên tiếp >= 4"
     elif failures >= 2 or ctx.get("weak_requested_upgrade"):
         model, effort, reason = "gemini-3.8-flash", "low", "nâng bậc vì lỗi lặp hoặc model yếu xin trợ giúp"
-    elif context_id in ("khi_ap", "thu_ngan") or has_problem:
-        model, effort, reason = "gemini-3.5-flash-lite", "low", "bước nhiều điều kiện hoặc có cảnh báo"
-    elif context_id is None:
-        model, effort, reason = "gemini-3.1-flash-lite", "low", "chưa nhận diện được khu vực"
+    elif has_problem:
+        model, effort, reason = "gemini-3.5-flash-lite", "low", "trang đang báo lỗi / cảnh báo"
     else:
-        model, reason = cheapest_chat_model(), "thao tác đơn giản"
+        # Bước thường (kể cả quy chế, thu ngân): model rẻ nhất, tắt reasoning. Kẹt hoặc trang báo lỗi mới leo bậc.
+        model, reason = cheapest_chat_model(), "bước thường: model rẻ nhất, không reasoning"
 
     return {
         "model": model,
