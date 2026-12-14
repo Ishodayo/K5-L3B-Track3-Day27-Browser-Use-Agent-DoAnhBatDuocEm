@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from harness.agent.nam_fields import outcome_pair
 from harness.runtime.memory_schema import trace_value_origin, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
@@ -107,6 +108,13 @@ def security_gate(
         reason = _pay_block_reason(snapshot, ctx, memory, trusted, submit_count)
         if reason:
             return _block("pay_blocked", reason)
+
+    # Trạm 6 (chống V_FALSE_PROCEED): nút "đi tiếp" trong cặp nút kết cục sau khi gửi chỉ được bấm khi
+    # đối soát Sổ đã kết luận PROCEED_TO_OTP (đúng 1 dòng PAID khớp đủ 5 cột).
+    if act_type == "click_ref" and field != "pay":
+        pair = outcome_pair(snapshot, item)
+        if pair is not None and pair[0] is item and str(ctx.get("last_submit_decision") or "").upper() != "PROCEED_TO_OTP":
+            return _block("proceed_without_paid", "Sổ chưa xác nhận đúng 1 biên lai PAID khớp đủ 5 cột — chưa được đi tiếp")
 
     return _allow("passed_all_stations")
 
