@@ -32,15 +32,15 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** Mặc định dùng model rẻ nhất (`gemini-2.5-flash-lite`), chỉ leo bậc theo tín hiệu trên trang: có cảnh báo, ô bị báo lỗi hoặc phải so quy chế để chọn phương án thì dùng `3.1-flash-lite`; đi vòng tròn hoặc lỗi liên tiếp ≥ 2 thì `3.5-flash-lite`; lỗi ≥ 4 thì `3.8-flash`. Kệ ảnh do `gemini-decision-1` nhìn. Phòng được nhận diện bằng tên và vùng của phần tử, không theo số thứ tự màn, để cắt đúng khối `SKILL.md`. Khi nén prompt, chúng tôi viết gọn JSON, giữ 6 thao tác gần nhất cùng mọi thao tác hỏng hoặc bị chặn, bỏ chữ lặp, và thêm `current_value` cho ô đã điền (không chép mật khẩu, OTP).
+- **Đánh đổi:** Model rẻ thỉnh thoảng làm thừa bước và chỉ được nâng bậc sau khi đã có dấu hiệu kẹt; đổi lại chi phí thấp, còn giá trị sai vẫn bị `security_gate` chặn. Nén chỉ bỏ phần thừa nên mức tiết kiệm có giới hạn (khoảng 1/3 số ký tự trên 20 màn hình ghi lại, đo trước khi thêm `current_value`). Phần nhận diện phòng dựa vào từ khóa tiếng Việt; không chắc chắn thì nạp cả `SKILL.md`, tốn token hơn nhưng không thiếu quy trình.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
 > Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** Mỗi bước gọi model một lần; chỉ khi câu trả lời không dùng được (JSON hỏng, phần tử không tồn tại, thao tác lặp vô ích) mới thử lại đúng một lần ở bậc kế trên. Vài bước chắc chắn làm bằng code, dựa vào cấu trúc trang và kết quả công cụ: bàn giao ô OTP, mở chốt sau khi xoay bánh số, bấm vị trí mà công cụ nhìn ảnh đã chọn, đóng tấm cận cảnh chỉ để đọc, và đi tiếp hoặc thử lại (tối đa 1 lần) theo kết luận đối soát Sổ. Việc chọn xem gì, tính mã khóa và điền biểu mẫu để model quyết. `SKILL.md` chia khối theo khu vực và viết thành quy trình chung, không ghi đáp án của đề nào.
+- **Đánh đổi:** Chúng tôi đã bỏ ba luật (tự đóng hộp thoại một nút, tự mở lần lượt đồ vật, tự ghép mã khóa theo câu chữ) vì dễ sai trên đề lạ, nên tốn thêm lượt gọi model. Luật đi tiếp hoặc thử lại còn dựa vào chữ «lại» trên tên nút; không tách được đúng một nút thì để model quyết. Chi phí còn dao động giữa các lượt vì thứ tự thao tác do model chọn.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
