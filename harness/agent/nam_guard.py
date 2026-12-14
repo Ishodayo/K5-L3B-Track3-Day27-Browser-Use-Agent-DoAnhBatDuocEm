@@ -85,14 +85,20 @@ def observe(snapshot: Mapping[str, Any], ctx: Mapping[str, Any]) -> None:
         st["notes"][_closeup_title(close_btn)] = {"text": "\n".join(own)[:_NOTE_LIMIT], "controls": controls}
 
 
-def _request_note(st: Mapping[str, Any]) -> str:
-    """Tấm cận cảnh mang lời mô tả vật phẩm: tấm chỉ để đọc (không có nút/ô nào ngoài nút cất lại),
-    không chứa mã vật phẩm hay chữ số đánh dấu; lấy tấm dài nhất."""
+def _request_note(st: Mapping[str, Any], strict: bool = True) -> str:
+    """Tấm cận cảnh mang lời mô tả vật phẩm.
+
+    Chặt: tấm chỉ để đọc (không có nút/ô nào ngoài nút cất lại), không chứa mã vật phẩm hay chữ số đánh dấu.
+    Nới: mọi tấm đã đọc. Trong mỗi mức lấy tấm dài nhất.
+    """
     best = ""
     for note in (st.get("notes") or {}).values():
-        text = str(note.get("text") or "") if isinstance(note, Mapping) else ""
+        if not isinstance(note, Mapping):
+            continue
+        text = str(note.get("text") or "")
         low = _fold(text)
-        if int(note.get("controls") or 0) or re.search(r"\b[a-z]{1,4}-\d{2,}\b", low) or re.search(r"so\s*:\s*\d", low):
+        if strict and (int(note.get("controls") or 0) or re.search(r"\b[a-z]{1,4}-\d{2,}\b", low)
+                       or re.search(r"so\s*:\s*\d", low)):
             continue
         if len(text) > len(best):
             best = text
@@ -131,16 +137,21 @@ def prepare_triage(action: dict[str, Any], snapshot: Mapping[str, Any], ctx: Map
     if st is None or action.get("type") != "visual_triage_shelf":
         return action
     note = _request_note(st)
-    if note:
-        out = dict(action)
-        out["query"] = note
-        out["reason"] = f"thị giác với mô tả đã đọc: {note[:160]}"
-        st["triaged"] = True
-        return out
-    prop = _unopened_prop(snapshot, st)
-    if prop is not None:
-        return _click(prop, "đọc các đồ vật chưa xem để lấy mô tả vật phẩm trước khi nhờ công cụ thị giác")
-    return action
+    if not note:
+        prop = _unopened_prop(snapshot, st)
+        if prop is not None:
+            return _click(prop, "đọc các đồ vật chưa xem để lấy mô tả vật phẩm trước khi nhờ công cụ thị giác")
+        given = " ".join(str(action.get(k) or "") for k in ("query", "librarian_request", "target_description")).strip()
+        # Đã xem hết đồ vật mà không có tấm "chỉ để đọc": dùng mô tả model đưa, hoặc tấm dài nhất đã đọc,
+        # hoặc chữ trên trang. Không bao giờ gọi thị giác với mô tả rỗng (cổng trả lỗi, khung chạy văng cả phòng).
+        note = given or _request_note(st, strict=False) or str(snapshot.get("text") or "").strip()[:_NOTE_LIMIT]
+    if not note:
+        return {"type": "wait", "reason": "chưa có mô tả vật phẩm để nhờ công cụ thị giác — quan sát lại"}
+    out = dict(action)
+    out["query"] = note
+    out["reason"] = f"thị giác với mô tả đã đọc: {note[:160]}"
+    st["triaged"] = True
+    return out
 
 
 def _ref_of(action: Mapping[str, Any], snapshot: Mapping[str, Any]) -> Mapping[str, Any] | None:

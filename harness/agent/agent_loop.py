@@ -215,7 +215,7 @@ def _after_model(
     return _click(opener, "mở khung ổ khóa để nhập mã") if opener else action
 
 
-def run_agent_step(
+def _run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
@@ -314,3 +314,37 @@ def _ask_model(
     note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
     second = ask(_next_model(model), "low", user_text + note)
     return second or first
+
+
+# Lỗi do chính yêu cầu gửi đi (tham số model, prompt quá dài, JSON hỏng...): bắt lại để không văng cả phòng.
+# Lỗi mạng / hết ngân sách (hạ tầng) vẫn ném tiếp cho khung chạy xử lý như quy định.
+_REQUEST_ERRORS = frozenset({"LLMSubmissionRequestError", "LLMRequestSchemaError", "LLMGraderParamError", "LLMContentError"})
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Một bước: đường tắt bằng code ($0), còn lại hỏi model (xem `_run_agent_step`).
+
+    Yêu cầu bị cổng model từ chối (HTTP 400 do tham số/prompt) thì hỏi lại 1 lần bằng model rẻ nhất với tham số
+    mặc định; vẫn lỗi hoặc hết lượt gọi của bước thì trả `wait` để quan sát lại, không làm sập phòng.
+    """
+    try:
+        return _run_agent_step(snapshot, route, ctx, llm_tools)
+    except Exception as exc:
+        if type(exc).__name__ not in _REQUEST_ERRORS:
+            raise
+    safe = dict(route)
+    safe.update({"model": _LADDER[0], "reasoning_effort": "default", "max_output_tokens": None})
+    try:
+        action = _ask_once(snapshot, safe, ctx, llm_tools)
+    except Exception as exc:
+        if type(exc).__name__ not in _REQUEST_ERRORS | {"StepCallCapError"}:
+            raise
+        action = None
+    if action and not _find_problem(action, snapshot, route, ctx):
+        return action
+    return {"type": "wait", "reason": "cổng model từ chối yêu cầu ở bước này — quan sát lại rồi hỏi lại"}
