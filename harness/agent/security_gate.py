@@ -185,7 +185,14 @@ def _pay_block_reason(
     if ev["form_rebuilt"] or ev["alert_appeared"]:
         return "trang vừa báo lỗi hoặc dựng lại biểu mẫu — điền lại các ô rồi mới thanh toán"
     form_values = ctx.get("form_values") or {}
-    if _form_marked_dirty(memory) and not all(form_values.get(f) for f in SENSITIVE_FIELDS):
+    # Sổ đã xác nhận lệnh trước chưa PAID và kết luận cho gửi lại 1 lần: nút gửi lại dùng đúng lệnh đang treo,
+    # không cần điền lại form (cờ needs_reverify do banner "chưa chắc đã ghi nhận" bật lên). Chống gửi đúp vẫn do C2 lo.
+    confirmed_retry = (
+        submit_count >= 1
+        and str(ctx.get("last_submit_decision") or "").upper() == "RETRY_SUBMIT_ONCE"
+        and bool(ctx.get("ledger_checked"))
+    )
+    if _form_marked_dirty(memory) and not confirmed_retry and not all(form_values.get(f) for f in SENSITIVE_FIELDS):
         return "bộ nhớ đánh dấu biểu mẫu cần điền lại (needs_reverify) — điền lại đủ mã tem, tài khoản nhận, số tiền"
     # aria-invalid chỉ được trang gỡ sau lần gửi kế tiếp, nên chỉ chặn khi chưa sửa ô nào kể từ lần gửi trước
     # (runner xóa form_values sau mỗi lần gửi) — chống M3_BLIND_RETRY_FORM mà không kẹt sau khi đã sửa.
