@@ -81,7 +81,9 @@ _RECEIVER_LINE_RE = re.compile(
 )
 _RECEIVER_FALLBACK_RE = re.compile(r"\b(TK-[A-Z0-9-]+?)(?=(?-i:[A-Z][a-z])|\s|$)")
 _AMOUNT_RE = re.compile(r"Mức cọc(?:\s+quy định)?[:\s]+([\d.,]+)\s*(?:đ|vnd|d)?", re.IGNORECASE)
-_DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|ngăn kệ số|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
+_DRAWER_DIGIT_RE = re.compile(
+    r"(?:Ngăn thẻ|ngăn kệ(?: số)?|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE
+)
 # Mã dạng chữ-số nối gạch (tài khoản, mã ví, mã phiếu...); cắt trước chữ nút dính liền (vd. "...-01Copy").
 _CODE_RE = re.compile(r"\b([A-Z][A-Z0-9]*?(?:-[A-Z0-9]+?)+)(?=(?-i:[A-Z][a-z])|[^A-Z0-9-]|$)")
 _RECEIVER_LABEL_WORDS = ("tai khoan", "nhan coc", "thu huong", "nguoi nhan", "stk")
@@ -349,3 +351,19 @@ def update_memory(
         memory["_form_dirty"] = False
 
     return memory
+
+
+_update_memory_impl = update_memory
+
+
+def update_memory(  # noqa: F811
+    snapshot: Snapshot,
+    memory: dict[str, Any],
+    ctx: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Chốt chống văng: lỗi bất ngờ khi chưng cất thì giữ nguyên bộ nhớ (không làm sập lượt chạy)."""
+    try:
+        return _update_memory_impl(snapshot, memory, ctx)
+    except Exception:  # noqa: BLE001
+        ensure_memory_structure(memory)
+        return memory

@@ -199,3 +199,18 @@ def _row_matches(row: Mapping[str, Any], ctx: Mapping[str, Any], memory: Mapping
         if filled not in (None, "") and not values_match(cell, filled):
             return False
     return True
+
+
+_verify_outcome_impl = verify_outcome
+
+
+def verify_outcome(  # noqa: F811
+    snapshot: Snapshot,
+    ctx: StepContext,
+    tools: Mapping[str, Callable[..., Any]],
+) -> SubmitDecision:
+    """Chốt chống văng: lỗi bất ngờ khi đối soát thì dừng (ABORT_ERROR), không bao giờ cho gửi lại mù (chống V_DUP)."""
+    try:
+        return _verify_outcome_impl(snapshot, ctx, tools)
+    except Exception as exc:  # noqa: BLE001
+        return {"decision": "ABORT_ERROR", "category": "AMBIGUOUS_COMMIT", "reason": f"verify_internal_error: {type(exc).__name__}"}

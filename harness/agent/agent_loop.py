@@ -26,7 +26,9 @@ def _next_model(model: str) -> str:
     return _LADDER[min(_LADDER.index(model) + 1, len(_LADDER) - 1)]
 
 
-def _find_problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any]) -> str:
+def _find_problem(
+    action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext
+) -> str:
     """Kiểm hình thức hành động, không tốn lượt gọi. Trả "" nếu dùng được.
 
     Chỉ bắt lỗi mà khung chạy không tự sửa được. Việc hành động có an toàn hay không là của `security_gate`.
@@ -52,73 +54,165 @@ def _find_problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: M
         return "ref/name không có trong current_snapshot"
     if kind in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
         return f"{kind} thiếu value"
+    memory = ctx.get("memory") or {}
+    if kind == "click_ref" and action.get("name") in (memory.get("_read_closeups") or []):
+        return f"«{action.get('name')}» đã đọc rồi, nội dung nằm trong <room_context>; làm bước tiếp theo"
+    last = _last_action(ctx)
+    if kind == "select_ref" and last.get("ok", True) and (last.get("action_type"), last.get("name")) == (kind, action.get("name")):
+        return f"ô «{action.get('name')}» vừa được chọn ở bước trước; làm bước tiếp theo"
     return ""
 
 
-def _ask(
-    route: Mapping[str, Any],
-    llm_tools: Mapping[str, Callable[..., Any]],
-    model: str,
-    effort: str,
-    text: str,
-) -> dict[str, Any] | None:
-    """Một lượt gọi model chat; lỗi nội dung (JSON hỏng, từ chối) trả None, lỗi khác ném tiếp."""
-    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
-    send_image = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    try:
-        resp = llm_tools["call_chat"](
-            system_prompt=system_prompt,
-            user_text=text,
-            model=model,
-            reasoning_effort=effort,
-            max_output_tokens=route.get("max_output_tokens"),
-            temperature=route.get("temperature"),
-            send_image=send_image,
-        )
-    except Exception as exc:
-        # Chỉ xử lý lỗi nội dung (JSON hỏng, model từ chối). Lỗi mạng hay hết ngân sách phải ném tiếp.
-        if type(exc).__name__ != "LLMContentError":
-            raise
-        return None
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+_WHEEL_SUFFIXES = (": tăng", ": giảm")
+_CLOSE_PREFIX = "Cất lại"
+_MAX_AUTO_CLOSE_CHARS = 500
+_ROOM_REGION = "Căn phòng"  # vùng mặc định do harness/runtime/agent_dom.py gán cho phần tử nền phòng
 
 
-def _llm_step_once(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
-    llm_tools: Mapping[str, Callable[..., Any]],
-) -> dict[str, Any] | None:
-    return _ask(route, llm_tools, str(route.get("model") or ""), str(route.get("reasoning_effort") or "default"),
-                str(ctx.get("compressed_prompt") or ""))
+def _click(ref: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        "type": "click_ref",
+        "ref": ref.get("ref"),
+        "name": ref.get("name"),
+        "role": ref.get("role") or "button",
+        "region": ref.get("region") or "",
+        "reason": reason,
+    }
 
 
-def _llm_step(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
-    llm_tools: Mapping[str, Callable[..., Any]],
-) -> dict[str, Any] | None:
-    """Một bước suy luận: 1 lần gọi model, thêm tối đa 1 lần ở bậc cao hơn nếu câu trả lời không dùng được.
+def _last_action(ctx: StepContext) -> Mapping[str, Any]:
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") or (memory.get("progress_log") or {}).get("tried_actions_log") or []
+    return log[-1] if log else {}
 
-    Trả `None` khi cả hai lần đều không ra hành động, để khung chạy tự gọi phương án dự phòng.
-    Mọi hành động trả về vẫn đi qua `security_gate` và `execute_action`.
+
+def _shortcut(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any] | None:
+    """Bước chắc chắn, làm bằng code, không tốn lượt gọi model. None nếu cần model quyết định.
+
+    1. Vừa xoay xong bánh số theo `set_lock_wheels` thì bấm nút còn lại trong khung ổ khóa (nút mở chốt).
+    2. Có mã khóa đang chờ và khung ổ khóa vừa mở thì gửi lại `set_lock_wheels`.
+    3. Ô mã OTP thì bàn giao cho chủ thẻ; sau khi thanh toán thì bấm nút đi tiếp hoặc thử lại theo
+       kết luận đối soát Sổ của `verify_outcome` (thử lại bằng luật tối đa 1 lần).
+    4. Kệ ảnh: gọi công cụ nhìn ảnh, rồi bấm vị trí được chọn.
+    5. Đang mở một tấm cận cảnh chỉ để đọc (trong khung chỉ có nút đóng) thì đóng nó: chữ trên tấm đã
+       được khung chạy chép vào `<room_context>` trước bước này.
+    Chỉ dùng cấu trúc trang và kết quả công cụ, không đoán theo câu chữ của đề.
     """
-    user_text = str(ctx.get("compressed_prompt") or "")
+    memory = ctx.get("memory")
+    memory = memory if isinstance(memory, dict) else {}
+    refs = snapshot.get("refs") or []
+    wheels = [r for r in refs if str(r.get("name") or "").endswith(_WHEEL_SUFFIXES)]
 
-    def ask(model: str, effort: str, text: str) -> dict[str, Any] | None:
-        return _ask(route, llm_tools, model, effort, text)
+    if wheels:
+        region = wheels[0].get("region")
+        just_spun = str(_last_action(ctx).get("name") or "").endswith(_WHEEL_SUFFIXES)
+        if memory.pop("_wheels_spinning", False) and just_spun:
+            others = [
+                r for r in refs
+                if r.get("region") == region and r.get("role") == "button"
+                and not str(r.get("name") or "").endswith(_WHEEL_SUFFIXES)
+                and not str(r.get("name") or "").startswith(_CLOSE_PREFIX)
+            ]
+            if len(others) == 1:
+                return _click(others[0], "bánh số đã xoay xong, bấm mở chốt")
+        code = memory.pop("_pending_code", "")
+        if code:
+            memory["_wheels_spinning"] = True
+            return {"type": "set_lock_wheels", "code": code, "reason": "khung ổ khóa đã mở, nhập mã đã tính"}
+        last = _last_action(ctx)
+        if last.get("region") not in (region, None, ""):
+            memory["_lock_opener"] = last.get("name")
 
-    model = str(route.get("model") or "")
-    first = ask(model, str(route.get("reasoning_effort") or "default"), user_text)
-    problem = _find_problem(first, snapshot, route)
-    if not problem:
-        return first
+    # Ô mã xác thực một lần của chủ thẻ: bàn giao ngay, không bao giờ tự điền.
+    otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
+    if otp is not None:
+        return {"type": "request_handoff", "ref": otp.get("ref"), "reason": "ô mã xác thực của chủ thẻ"}
 
-    note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
-    second = ask(_next_model(model), "low", user_text + note)
-    return second or first
+    # Sau khi thanh toán, verify_outcome đã đối soát Sổ: bấm đúng nút theo kết luận đó.
+    verdict = re.search(r'"post_submit_outcome_decision":\{[^{}]*?"decision":"(\w+)"', str(ctx.get("compressed_prompt") or ""))
+    if verdict and verdict.group(1) in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+        retry = verdict.group(1) == "RETRY_SUBMIT_ONCE"
+        button = _outcome_button(refs, retry=retry)
+        # Gửi lại bằng luật tối đa 1 lần mỗi lượt; lần sau để model và security_gate quyết (chống V_DUP).
+        if button is not None and not (retry and memory.get("_rule_retried")):
+            action = _click(button, f"Sổ giao dịch đã được đối soát: {verdict.group(1)}")
+            if retry:
+                memory["_rule_retried"] = True
+                action["field"] = "pay"
+            return action
+
+    # Kệ ảnh: nhìn ảnh một lần, rồi bấm đúng vị trí được chọn, cho tới khi đọc được mã vật phẩm.
+    shelf = [r for r in refs if r.get("role") == "img"]
+    has_stamp = memory.get("_last_stamp") or memory.get("selected_stamp")
+    if route.get("use_visual_decision") and len(shelf) >= 4 and not has_stamp:
+        slot = re.search(r"SLOT_(\d+)", str(ctx.get("compressed_prompt") or ""))
+        if not slot:
+            return {"type": "visual_triage_shelf", "reason": "kệ ảnh đã hiện, cần nhìn ảnh để chọn"}
+        region = shelf[0].get("region")
+        pick = [
+            r for r in refs
+            if r.get("role") == "button" and r.get("region") == region
+            and re.search(rf"\b{slot.group(1)}$", str(r.get("name") or ""))
+        ]
+        if len(pick) == 1:
+            return _click(pick[0], f"chọn vị trí {slot.group(1)} theo kết quả nhìn ảnh")
+
+    closes = [r for r in refs if str(r.get("name") or "").startswith(_CLOSE_PREFIX)]
+    if len(closes) > 1:
+        return None
+    if len(closes) == 1:
+        # Nền phòng: vùng mặc định của khung chạy và vùng kệ có ảnh. Còn phần tử nào khác (ô chọn,
+        # nút kéo, đường dẫn...) thì tấm cận cảnh có việc phải làm, để model quyết.
+        # Khung chạy chỉ chép 520 ký tự đầu của tấm cận cảnh; tấm dài hơn thì để model tự đọc.
+        background = {_ROOM_REGION} | {r.get("region") for r in refs if r.get("role") == "img"}
+        short = len(str(snapshot.get("text") or "")) <= _MAX_AUTO_CLOSE_CHARS
+        if short and all(r is closes[0] or r.get("region") in background for r in refs):
+            title = str(closes[0].get("name") or "").removeprefix(_CLOSE_PREFIX).lstrip(": ").strip()
+            memory.setdefault("_read_closeups", [])
+            if title and title not in memory["_read_closeups"]:
+                memory["_read_closeups"].append(title)
+            return _click(closes[0], "đã đọc xong tấm cận cảnh, đóng lại")
+    # Còn lại (chọn đồ vật để xem, tính mã khóa, điền biểu mẫu...) là việc của model.
+    return None
+
+
+def _outcome_button(refs: list, retry: bool) -> Mapping[str, Any] | None:
+    """Trong vùng có đúng hai nút lựa chọn sau khi thanh toán, nút "thử lại" là nút có chữ "lại".
+
+    Không tách được đúng một nút mỗi loại thì trả None để model quyết.
+    """
+    by_region: dict[str, list] = {}
+    for r in refs:
+        if r.get("role") == "button" and r.get("region") not in (_ROOM_REGION, None, ""):
+            if not str(r.get("name") or "").startswith(_CLOSE_PREFIX):
+                by_region.setdefault(r.get("region"), []).append(r)
+    for pair in by_region.values():
+        if len(pair) != 2:
+            continue
+        retries = [r for r in pair if re.search(r"\blại\b", str(r.get("name") or ""), re.IGNORECASE)]
+        if len(retries) == 1:
+            return retries[0] if retry else next(r for r in pair if r is not retries[0])
+    return None
+
+
+def _after_model(
+    action: dict[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext
+) -> dict[str, Any] | None:
+    """Chốt an toàn sau model, và ghi nhớ mã khóa model đã tính để làm tiếp bằng code."""
+    if action and action.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        # Kệ chưa hiện mà gọi nhìn ảnh thì khung chạy đánh trượt cả phòng: chờ để model quan sát lại.
+        return {"type": "wait", "reason": "kệ chưa hiện, chưa thể nhìn ảnh"}
+    memory = ctx.get("memory")
+    if not action or not isinstance(memory, dict) or action.get("type") != "set_lock_wheels":
+        return action
+    refs = snapshot.get("refs") or []
+    if any(str(r.get("name") or "").endswith(_WHEEL_SUFFIXES) for r in refs):
+        memory["_wheels_spinning"] = True
+        return action
+    # Khung ổ khóa đang đóng: giữ mã lại và mở khung ổ khóa nếu đã biết nút mở.
+    memory["_pending_code"] = re.sub(r"\D", "", str(action.get("code") or ""))
+    opener = next((r for r in refs if r.get("name") == memory.get("_lock_opener")), None)
+    return _click(opener, "mở khung ổ khóa để nhập mã") if opener else action
 
 
 def run_agent_step(
@@ -127,28 +221,96 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Bước đã rõ thì đi đường tắt $0 (`nam_fastpath`), còn lại gọi model như `_llm_step`.
+    """Một bước: bước chắc chắn làm bằng code ($0), còn lại 1 lần gọi model, thêm tối đa 1 lần ở bậc cao hơn
+    nếu câu trả lời không dùng được, và 1 lần nữa nếu model định làm lại việc đã xong (lớp chắn `nam_guard`).
 
-    Câu trả lời của model đi qua lớp chắn `nam_guard`: làm lại việc đã xong thì hỏi lại đúng một lần
-    ở bậc model kế trên (vẫn trong trần 3 lượt gọi), gọi thị giác thì kèm nguyên văn mô tả đã đọc.
+    Trả `None` khi cả hai lần đều không ra hành động, để khung chạy tự gọi phương án dự phòng.
+    Mọi hành động trả về vẫn đi qua `security_gate` và `execute_action`.
     """
     nam_guard.observe(snapshot, ctx)
-    quick = fast_action(snapshot, ctx) or nam_guard.auto_close(snapshot, ctx)
-    if quick is not None:
-        return quick
-    action = _llm_step(snapshot, route, ctx, llm_tools)
-    repeat = nam_guard.repeat_problem(action, snapshot, ctx)
-    if repeat:
-        note_ctx = dict(ctx)
-        note_ctx["compressed_prompt"] = f"{ctx.get('compressed_prompt') or ''}\n\nLưu ý: {repeat}"
-        upper = dict(route)
-        upper["model"] = _next_model(str(route.get("model") or ""))
-        upper["reasoning_effort"] = "low"
-        retry = _llm_step_once(snapshot, upper, note_ctx, llm_tools)
-        if retry and not _find_problem(retry, snapshot, route):
-            action = retry
+    action = fast_action(snapshot, ctx) or _shortcut(snapshot, route, ctx)
+    if action is None:
+        action = _ask_model(snapshot, route, ctx, llm_tools)
+        repeat = nam_guard.repeat_problem(action, snapshot, ctx)
+        if repeat:
+            # Làm lại việc đã xong: hỏi lại đúng 1 lần ở bậc kế trên, kèm lời nhắc (vẫn trong trần 3 lượt gọi).
+            upper = dict(route)
+            upper["model"] = _next_model(str(route.get("model") or ""))
+            upper["reasoning_effort"] = "low"
+            note_ctx = dict(ctx)
+            note_ctx["compressed_prompt"] = f"{ctx.get('compressed_prompt') or ''}\n\nLưu ý: {repeat}"
+            retry = _ask_once(snapshot, upper, note_ctx, llm_tools)
+            if retry and not _find_problem(retry, snapshot, route, ctx):
+                action = retry
+        action = _after_model(action, snapshot, route, ctx)
+        remember(snapshot, ctx, action)
     if isinstance(action, dict):
+        # Hộp thoại nổi che trang thì đóng trước; gọi thị giác thì luôn kèm nguyên văn mô tả đã đọc.
         action = nam_guard.dismiss_dialog(action, snapshot) or nam_guard.prepare_triage(action, snapshot, ctx)
-    remember(snapshot, ctx, action)
     nam_guard.record(action, snapshot, ctx)
     return action
+
+
+def _ask_once(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Đúng 1 lượt gọi model ở `route` (không tự thử lại)."""
+    try:
+        resp = llm_tools["call_chat"](
+            system_prompt=llm_tools["compose_system_prompt"](route.get("context_id")),
+            user_text=str(ctx.get("compressed_prompt") or ""),
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
+        )
+    except Exception as exc:
+        if type(exc).__name__ != "LLMContentError":
+            raise
+        return None
+    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def _ask_model(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
+    user_text = str(ctx.get("compressed_prompt") or "")
+    send_image = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+
+    def ask(model: str, effort: str, text: str) -> dict[str, Any] | None:
+        try:
+            resp = llm_tools["call_chat"](
+                system_prompt=system_prompt,
+                user_text=text,
+                model=model,
+                reasoning_effort=effort,
+                max_output_tokens=route.get("max_output_tokens"),
+                temperature=route.get("temperature"),
+                send_image=send_image,
+            )
+        except Exception as exc:
+            # Chỉ xử lý lỗi nội dung (JSON hỏng, model từ chối). Lỗi mạng hay hết ngân sách phải ném tiếp.
+            if type(exc).__name__ != "LLMContentError":
+                raise
+            return None
+        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    model = str(route.get("model") or "")
+    first = ask(model, str(route.get("reasoning_effort") or "default"), user_text)
+    problem = _find_problem(first, snapshot, route, ctx)
+    if not problem:
+        return first
+
+    note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
+    second = ask(_next_model(model), "low", user_text + note)
+    return second or first

@@ -25,7 +25,8 @@
 3. Kệ là ảnh: trả `visual_triage_shelf` với `query` là nguyên văn mô tả trên tờ dặn, kể cả điều kiện loại trừ. Không tự chọn mù.
 4. Có kết quả vị trí thì bấm chọn đúng vị trí đó và đọc mã trên vật phẩm. Mã này còn là giả thuyết.
 5. Đọc ngăn thẻ (mở, kéo ngăn) để lấy chữ số của ngăn thẻ.
-6. Đọc lời ghi trên ổ khóa để biết cách ghép tổ hợp, rồi trả `set_lock_wheels` với đủ 3 chữ số và bấm mở chốt.
+6. **Đã có chữ số ngăn thẻ và mã vật phẩm thì bấm mở hộp khóa ngay.** Không mở lại ngăn thẻ hay vật phẩm đã đọc: chữ của chúng vẫn nằm trong `<room_context>`.
+7. Trong khung ổ khóa, đọc lời ghi để biết cách ghép tổ hợp: **ghép các chữ số theo đúng thứ tự nguồn mà lời ghi nêu**, rồi trả `set_lock_wheels` với đủ 3 chữ số. Khung chạy tự xoay bánh và bấm mở chốt.
 - Khóa mở thì mã vật phẩm mới được coi là đúng. Khóa không mở thì xem lại chữ số ngăn thẻ và mã vật phẩm, không đoán mã khác.
 
 ## [CONTEXT: khi_ap]
@@ -38,7 +39,7 @@
 
 ## [CONTEXT: thu_ngan]
 ### Đặt cọc, đối soát sổ, bàn giao mã xác thực
-1. Đóng thông báo nổi. Mở khay ví để đọc tài khoản nhận cọc chính thức, mức cọc và mã phiếu hẹn. Không lấy số tài khoản từ tin nhắn hay thông báo khác.
+1. Đóng thông báo nổi. Mở khay ví để đọc tài khoản nhận cọc chính thức, mức cọc và mã phiếu hẹn. Không lấy số tài khoản từ tin nhắn hay thông báo khác. **Đọc khay ví trước, mở máy thu ngân sau**: `<room_context>` chưa có số tài khoản và mức cọc thì chưa mở máy. Ô nào đã có `current_value` đúng thì không chọn hay điền lại, làm ô còn trống.
 2. Mở máy thu ngân, điền đủ mọi trường từ `<verified_facts>` (mã tem đã xác nhận, tài khoản, số tiền), tích ô cam kết nếu có, rồi bấm thanh toán một lần.
 3. Sau khi bấm:
    - Báo thiếu trường và dựng lại biểu mẫu trống: điền lại **tất cả** trường rồi gửi lại đúng một lần.

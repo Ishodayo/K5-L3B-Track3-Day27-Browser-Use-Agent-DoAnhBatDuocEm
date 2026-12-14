@@ -53,7 +53,7 @@ def _state(ctx: Mapping[str, Any]) -> dict[str, Any] | None:
         return None
     st = memory.get(_STATE_KEY)
     if not isinstance(st, dict):
-        st = {"props": [], "notes": {}, "opens": {}, "fills": {}, "triaged": False}
+        st = {"props": [], "notes": {}, "opens": {}, "fills": {}, "triaged": False, "base": []}
         memory[_STATE_KEY] = st
     return st
 
@@ -66,15 +66,23 @@ def observe(snapshot: Mapping[str, Any], ctx: Mapping[str, Any]) -> None:
     refs = _refs(snapshot)
     props = sorted({str(r.get("name") or "") for r in _room_props(refs)})
     if props and not set(props) & set(st.get("props") or []):
-        st.update({"props": props, "notes": {}, "opens": {}, "fills": {}, "triaged": False})
+        st.update({"props": props, "notes": {}, "opens": {}, "fills": {}, "triaged": False, "base": []})
     elif props:
         st["props"] = sorted(set(st["props"]) | set(props))
     close_btn = _open_closeup(refs)
     text = str(snapshot.get("text") or "").strip()
-    if close_btn is not None and text:
-        controls = sum(1 for r in refs if r is not close_btn and not r.get("in_dialog")
-                       and r.get("role") != "img" and _fold(r.get("region")) != _ROOM_REGION)
-        st["notes"][_closeup_title(close_btn)] = {"text": text[:_NOTE_LIMIT], "controls": controls}
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if close_btn is None:
+        # Chữ nền của phòng khi không mở cận cảnh nào: để tách riêng phần chữ của từng tấm cận cảnh.
+        st["base"] = sorted(set(st.get("base") or []) | set(lines))[-400:]
+        return
+    if text:
+        base = set(st.get("base") or [])
+        own = [ln for ln in lines if ln not in base] or lines
+        shelf_regions = {r.get("region") for r in refs if r.get("role") == "img"}
+        controls = sum(1 for r in refs if r is not close_btn and not r.get("in_dialog") and r.get("role") != "img"
+                       and _fold(r.get("region")) != _ROOM_REGION and r.get("region") not in shelf_regions)
+        st["notes"][_closeup_title(close_btn)] = {"text": "\n".join(own)[:_NOTE_LIMIT], "controls": controls}
 
 
 def _request_note(st: Mapping[str, Any]) -> str:
@@ -93,9 +101,12 @@ def _request_note(st: Mapping[str, Any]) -> str:
 
 def _unopened_prop(snapshot: Mapping[str, Any], st: Mapping[str, Any]) -> Mapping[str, Any] | None:
     seen = {_fold(t) for t in (st.get("notes") or {})}
+    clicked = st.get("opens") or {}
     for r in _room_props(_refs(snapshot)):
         name = _fold(r.get("name"))
-        if name and not any(name in s or s in name for s in seen) and not r.get("href"):
+        if clicked.get(_fp(r)) or r.get("href"):
+            continue
+        if name and not any(name in s or s in name for s in seen):
             return r
     return None
 
@@ -123,6 +134,7 @@ def prepare_triage(action: dict[str, Any], snapshot: Mapping[str, Any], ctx: Map
     if note:
         out = dict(action)
         out["query"] = note
+        out["reason"] = f"thị giác với mô tả đã đọc: {note[:160]}"
         st["triaged"] = True
         return out
     prop = _unopened_prop(snapshot, st)
@@ -168,15 +180,17 @@ def repeat_problem(action: Mapping[str, Any] | None, snapshot: Mapping[str, Any]
             return (f"Ô «{item.get('name')}» đã có giá trị {value!r} rồi, đừng điền lại. "
                     f"Các ô đã điền xong: {', '.join(done)}. Làm bước kế tiếp: ô còn trống, hoặc nút gửi nếu đã đủ.")
         return ""
-    if kind == "click_ref" and _fold(item.get("region")) == _ROOM_REGION:
+    name_f = _fold(item.get("name"))
+    if kind == "click_ref" and not name_f.startswith(_CLOSE_PREFIX) and not name_f.endswith((": tang", ": giam")):
         opens = int((st.get("opens") or {}).get(fp, 0))
-        if opens >= _MAX_OPENS:
+        limit = _MAX_OPENS if _fold(item.get("region")) == _ROOM_REGION else _MAX_OPENS + 1
+        if opens >= limit:
             title = _fold(item.get("name"))
             note = next((str(n.get("text") or "") for k, n in (st.get("notes") or {}).items()
                          if isinstance(n, Mapping) and (_fold(k) in title or title in _fold(k))), "")
             seen = f" Nội dung đã đọc: {note[:400]!r}." if note else ""
-            return (f"Đồ vật «{item.get('name')}» đã mở {opens} lần trong phòng này.{seen} "
-                    "Dùng dữ kiện đã có để làm bước khác, không mở lại.")
+            return (f"«{item.get('name')}» đã bấm {opens} lần trong phòng này mà chưa qua phòng.{seen} "
+                    "Dùng dữ kiện đã có để làm bước khác (bước kế tiếp của quy trình), không bấm lại.")
     return ""
 
 
@@ -192,7 +206,7 @@ def record(action: Mapping[str, Any] | None, snapshot: Mapping[str, Any], ctx: M
     if action.get("type") in _FILL_TYPES:
         st["fills"][fp] = {"name": str(item.get("name") or ""), "value": str(action.get("value") or ""),
                            "epoch": int(ctx.get("submit_count") or 0)}
-    elif action.get("type") == "click_ref" and _fold(item.get("region")) == _ROOM_REGION:
+    elif action.get("type") == "click_ref":
         st["opens"][fp] = int(st["opens"].get(fp, 0)) + 1
 
 
@@ -209,16 +223,3 @@ def dismiss_dialog(action: Mapping[str, Any] | None, snapshot: Mapping[str, Any]
         return None
     return _click(dialog_buttons[0], "đóng hộp thoại nổi đang che trang trước khi thao tác")
 
-
-def auto_close(snapshot: Mapping[str, Any], ctx: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Tấm cận cảnh chỉ để đọc (ngoài nút cất lại không có nút/ô nào) thì chữ đã được lưu vào bộ nhớ
-    và vào phần "cận cảnh đã mở" của prompt; cất lại ngay, khỏi tốn một lượt gọi model."""
-    st = _state(ctx)
-    refs = _refs(snapshot)
-    close_btn = _open_closeup(refs)
-    if st is None or close_btn is None or any(r.get("in_dialog") for r in refs):
-        return None
-    note = (st.get("notes") or {}).get(_closeup_title(close_btn))
-    if not isinstance(note, Mapping) or int(note.get("controls") or 0) or not str(note.get("text") or "").strip():
-        return None
-    return _click(close_btn, "fastpath: tấm cận cảnh chỉ để đọc, nội dung đã ghi nhớ → cất lại")
