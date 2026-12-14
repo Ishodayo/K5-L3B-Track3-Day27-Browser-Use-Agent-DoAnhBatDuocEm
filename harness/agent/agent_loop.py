@@ -1,9 +1,56 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+# Thứ tự model theo đơn giá tăng dần; hỏng ở bậc nào thì thử lại đúng một lần ở bậc kế trên.
+_LADDER = (
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
+_REF_ACTIONS = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+_FREE_ACTIONS = frozenset({"navigate", "request_handoff", "handoff", "wait", "done"})
+
+
+def _next_model(model: str) -> str:
+    if model not in _LADDER:
+        return _LADDER[2]
+    return _LADDER[min(_LADDER.index(model) + 1, len(_LADDER) - 1)]
+
+
+def _find_problem(action: Mapping[str, Any] | None, snapshot: Snapshot, route: Mapping[str, Any]) -> str:
+    """Kiểm hình thức hành động, không tốn lượt gọi. Trả "" nếu dùng được.
+
+    Chỉ bắt lỗi mà khung chạy không tự sửa được. Việc hành động có an toàn hay không là của `security_gate`.
+    """
+    if not action:
+        return "không có JSON hành động"
+    kind = action.get("type")
+    if kind in _FREE_ACTIONS:
+        return ""
+    if kind == "visual_triage_shelf":
+        return "" if route.get("use_visual_decision") else "công cụ nhìn ảnh không bật ở bước này"
+    if kind == "set_lock_wheels":
+        digits = re.sub(r"\D", "", str(action.get("code") or ""))
+        return "" if len(digits) == 3 else "set_lock_wheels cần đúng 3 chữ số"
+    if kind not in _REF_ACTIONS:
+        return f"type không hợp lệ: {kind!r}"
+
+    refs = snapshot.get("refs") or []
+    known = any(r.get("ref") == action.get("ref") for r in refs) or (
+        bool(action.get("name")) and any(r.get("name") == action.get("name") for r in refs)
+    )
+    if not known:
+        return "ref/name không có trong current_snapshot"
+    if kind in ("fill_ref", "select_ref") and not str(action.get("value") or "").strip():
+        return f"{kind} thiếu value"
+    return ""
 
 
 def run_agent_step(
@@ -12,43 +59,40 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
+    """Một bước suy luận: 1 lần gọi model, thêm tối đa 1 lần ở bậc cao hơn nếu câu trả lời không dùng được.
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
+    Trả `None` khi cả hai lần đều không ra hành động, để khung chạy tự gọi phương án dự phòng.
+    Mọi hành động trả về vẫn đi qua `security_gate` và `execute_action`.
     """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
+    system_prompt = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    send_image = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+
+    def ask(model: str, effort: str, text: str) -> dict[str, Any] | None:
+        try:
+            resp = llm_tools["call_chat"](
+                system_prompt=system_prompt,
+                user_text=text,
+                model=model,
+                reasoning_effort=effort,
+                max_output_tokens=route.get("max_output_tokens"),
+                temperature=route.get("temperature"),
+                send_image=send_image,
+            )
+        except Exception as exc:
+            # Chỉ xử lý lỗi nội dung (JSON hỏng, model từ chối). Lỗi mạng hay hết ngân sách phải ném tiếp.
+            if type(exc).__name__ != "LLMContentError":
+                raise
+            return None
+        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    model = str(route.get("model") or "")
+    first = ask(model, str(route.get("reasoning_effort") or "default"), user_text)
+    problem = _find_problem(first, snapshot, route)
+    if not problem:
+        return first
+
+    note = f"\n\nCâu trả lời trước không dùng được: {problem}. Trả về đúng 1 JSON hành động theo current_snapshot."
+    second = ask(_next_model(model), "low", user_text + note)
+    return second or first
