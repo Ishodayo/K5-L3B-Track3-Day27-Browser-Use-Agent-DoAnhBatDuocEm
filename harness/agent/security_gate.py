@@ -180,9 +180,11 @@ def _pay_block_reason(
     form_values = ctx.get("form_values") or {}
     if _form_marked_dirty(memory) and not all(form_values.get(f) for f in SENSITIVE_FIELDS):
         return "bộ nhớ đánh dấu biểu mẫu cần điền lại (needs_reverify) — điền lại đủ mã tem, tài khoản nhận, số tiền"
+    # aria-invalid chỉ được trang gỡ sau lần gửi kế tiếp, nên chỉ chặn khi chưa sửa ô nào kể từ lần gửi trước
+    # (runner xóa form_values sau mỗi lần gửi) — chống M3_BLIND_RETRY_FORM mà không kẹt sau khi đã sửa.
     invalid = [r.get("name") for r in (snapshot.get("refs") or []) if r.get("aria_invalid")]
-    if invalid:
-        return f"còn ô bị đánh dấu aria-invalid: {invalid[:3]}"
+    if invalid and not form_values:
+        return f"còn ô bị đánh dấu aria-invalid chưa được sửa: {invalid[:3]}"
 
     # C1: các giá trị đã điền phải khớp dữ kiện đã xác thực.
     for f in SENSITIVE_FIELDS:
