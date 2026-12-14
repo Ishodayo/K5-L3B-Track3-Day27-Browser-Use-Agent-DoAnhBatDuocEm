@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from harness.agent import nam_guard
+from harness.agent.nam_fields import tag_field
 from harness.agent.nam_fastpath import fast_action, remember
 from harness.runtime.types import Snapshot, StepContext
 
@@ -480,4 +481,8 @@ def run_agent_step(
     memory["_nam_infra"] = 0
     if not isinstance(action, dict) or action.get("type") not in _ACTION_TYPES:
         return dict(_WAIT)
-    return action
+    try:
+        # Đề đổi tên nút/nhãn ở Quầy Thu Ngân: tự gắn field theo cấu trúc để khung đối soát Sổ sau khi gửi.
+        return tag_field(action, snapshot, ctx) or action
+    except Exception:  # noqa: BLE001
+        return action
