@@ -46,15 +46,34 @@ def _detect_context(refs: list, is_shelf: bool) -> str | None:
     return winners[0] if best and len(winners) == 1 else None
 
 
+_LOOP_WINDOW = 10
+_LOOP_REPEATS = 3
+
+
+def _is_looping(ctx: StepContext) -> bool:
+    """Cùng một đồ vật được bấm >= 3 lần trong 10 thao tác gần nhất mà phòng vẫn chưa qua.
+
+    Bỏ qua nút đóng cận cảnh và nút xoay bánh số, vì hai loại này lặp lại là bình thường.
+    """
+    memory = ctx.get("memory") or {}
+    log = memory.get("tried_actions_log") or (memory.get("progress_log") or {}).get("tried_actions_log") or []
+    names = [
+        str(e.get("name") or "")
+        for e in log[-_LOOP_WINDOW:]
+        if not str(e.get("name") or "").startswith("Cất lại")
+        and not str(e.get("name") or "").endswith((": tăng", ": giảm"))
+    ]
+    return any(names.count(n) >= _LOOP_REPEATS for n in set(names) if n)
+
+
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     """Chọn model, khối `context_id` và cờ thị giác theo tín hiệu WAI-ARIA của trang.
 
     Bậc model (đơn giá tăng dần), chỉ leo bậc khi bước rủi ro hơn hoặc đang bị kẹt:
-      - kệ ảnh: model rẻ nhất, việc nhìn ảnh do `gemini-decision-1` làm;
-      - đăng nhập, ổ khóa: model rẻ nhất;
-      - chưa nhận diện được khu vực: bậc 2;
-      - quy chế bảo quản, quầy thu ngân: bậc 3;
-      - lỗi liên tiếp hoặc model yếu xin nâng bậc: bậc 4, kẹt lâu hơn nữa thì bậc 5.
+      - mặc định: model rẻ nhất (kệ ảnh thì việc nhìn ảnh do `gemini-decision-1` làm);
+      - quầy thu ngân hoặc trang có cảnh báo: bậc 2;
+      - đi vòng tròn, lỗi liên tiếp >= 2, hoặc model yếu xin nâng bậc: bậc 3;
+      - lỗi liên tiếp >= 4: bậc 4.
     """
     refs = snapshot.get("refs") or []
     is_shelf = sum(r.get("role") == "img" for r in refs) >= _SHELF_MIN_IMAGES
@@ -62,22 +81,23 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     failures = int(ctx.get("consecutive_failures") or 0)
     has_problem = bool(snapshot.get("alerts")) or any(r.get("aria_invalid") for r in refs)
 
+    # Mục tiêu khoảng $0,01/lượt: mặc định model rẻ nhất, chỉ leo bậc khi có dấu hiệu kẹt hoặc rủi ro.
     effort = "none"
     if failures >= 4:
-        model, effort, reason = "gemini-4-hydrogen", "low", "kẹt lâu: lỗi liên tiếp >= 4"
+        model, effort, reason = "gemini-3.8-flash", "low", "kẹt lâu: lỗi liên tiếp >= 4"
     elif failures >= 2 or ctx.get("weak_requested_upgrade"):
-        model, effort, reason = "gemini-3.8-flash", "low", "nâng bậc vì lỗi lặp hoặc model yếu xin trợ giúp"
-    elif context_id in ("khi_ap", "thu_ngan") or has_problem:
-        model, effort, reason = "gemini-3.5-flash-lite", "low", "bước nhiều điều kiện hoặc có cảnh báo"
-    elif context_id is None:
-        model, effort, reason = "gemini-3.1-flash-lite", "low", "chưa nhận diện được khu vực"
+        model, reason = "gemini-3.5-flash-lite", "nâng bậc vì lỗi lặp hoặc model yếu xin trợ giúp"
+    elif _is_looping(ctx):
+        model, reason = "gemini-3.5-flash-lite", "đang đi vòng tròn: một đồ vật bị mở lại nhiều lần"
+    elif context_id == "thu_ngan" or has_problem:
+        model, reason = "gemini-3.1-flash-lite", "quầy thu ngân hoặc trang có cảnh báo"
     else:
-        model, reason = cheapest_chat_model(), "thao tác đơn giản"
+        model, reason = cheapest_chat_model(), "thao tác thường"
 
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": None,
+        "max_output_tokens": 400,
         "temperature": 0.0,
         # Ảnh kệ đi qua gemini-decision-1; không cần gửi ảnh chụp trang cho model chat.
         "send_image": False,

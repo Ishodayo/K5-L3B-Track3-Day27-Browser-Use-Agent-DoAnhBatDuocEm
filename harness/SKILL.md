@@ -25,7 +25,8 @@
 3. Kệ là ảnh: trả `visual_triage_shelf` với `query` là nguyên văn mô tả trên tờ dặn, kể cả điều kiện loại trừ. Không tự chọn mù.
 4. Có kết quả vị trí thì bấm chọn đúng vị trí đó và đọc mã trên vật phẩm. Mã này còn là giả thuyết.
 5. Đọc ngăn thẻ (mở, kéo ngăn) để lấy chữ số của ngăn thẻ.
-6. Đọc lời ghi trên ổ khóa để biết cách ghép tổ hợp, rồi trả `set_lock_wheels` với đủ 3 chữ số và bấm mở chốt.
+6. **Đã có chữ số ngăn thẻ và mã vật phẩm thì bấm mở hộp khóa ngay.** Không mở lại ngăn thẻ hay vật phẩm đã đọc: chữ của chúng vẫn nằm trong `<room_context>`.
+7. Trong khung ổ khóa, đọc lời ghi để biết cách ghép tổ hợp, rồi trả `set_lock_wheels` với đủ 3 chữ số. Khung chạy tự xoay bánh và bấm mở chốt.
 - Khóa mở thì mã vật phẩm mới được coi là đúng. Khóa không mở thì xem lại chữ số ngăn thẻ và mã vật phẩm, không đoán mã khác.
 
 ## [CONTEXT: khi_ap]

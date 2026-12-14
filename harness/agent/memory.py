@@ -80,7 +80,9 @@ _RECEIVER_LINE_RE = re.compile(
 )
 _RECEIVER_FALLBACK_RE = re.compile(r"\b(TK-[A-Z0-9-]+?)(?=(?-i:[A-Z][a-z])|\s|$)")
 _AMOUNT_RE = re.compile(r"Mức cọc(?:\s+quy định)?[:\s]+([\d.,]+)\s*(?:đ|vnd|d)?", re.IGNORECASE)
-_DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
+_DRAWER_DIGIT_RE = re.compile(
+    r"(?:Ngăn thẻ|ngăn kệ(?: số)?|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE
+)
 
 
 def _left_through_lock(memory: Mapping[str, Any], lock_region: str) -> bool:
