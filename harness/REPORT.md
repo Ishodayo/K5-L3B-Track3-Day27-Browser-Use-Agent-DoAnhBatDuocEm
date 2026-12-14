@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** DoAnhBatDuocEm
+- **Thành viên:** Nguyễn Thành Nam (2A202603934), Vũ Huy Hiệu (2A202603979), Đặng Nhật Huy (2A202603822) *(khớp với `TEAM.md` ở gốc repo)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -25,8 +25,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `observe_page` chờ DOM ổn định tối đa 3 vòng (hết `aria-busy`, hết fetch đang chờ) và bỏ mọi phần tử `opacity < 0.05`. `update_memory` chỉ nâng một giả thuyết thành dữ kiện đã xác thực khi chữ làm bằng chứng có nguyên văn trong DOM của bước đó (ví dụ tài khoản nhận cọc lưu bằng chính mã, bỏ mã ví của mình và mã trong ủy quyền). Trang báo lỗi form thì hạ trạng thái form để gửi lại có kiểm soát.
+- **Đánh đổi:** Chờ DOM chậm hơn vài trăm ms mỗi bước nhưng không đọc sớm. Luật xác thực chặt nên đôi khi bỏ sót dữ kiện ghi khác chữ; khi đó model phải đọc lại trang, tốn thêm lượt gọi.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
@@ -46,8 +46,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:** `security_gate` chặn phần tử tàng hình, đường dẫn khác origin trong ủy quyền, giá trị chỉ có trong giả thuyết, và chỉ đòi bàn giao khi đúng là ô mã một lần (`autocomplete=one-time-code`). `browser_tools` phân giải nút trùng tên theo vùng, sau khi nộp thì đối soát Sổ đủ 5 cột: đúng 1 dòng PAID mới đi tiếp, chưa có thì gửi lại tối đa 1 lần, không đọc được Sổ thì dừng. Mọi hàm đều có chốt bắt lỗi (lỗi bất ngờ thì chặn hoặc dừng, không gửi mù).
+- **Đánh đổi:** Chặn chặt nên có lúc model phải hỏi lại vài lần (tốn lượt gọi); đổi lại không có lỗi trả tiền trùng (V_DUP) hay tự nhập OTP.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
@@ -60,13 +60,13 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | chưa đo | chưa đo | chưa đo | chưa đo | N/A | chưa đo |
+| `public_case_1` | **Bản hoàn thiện** | 4/4 (1 lượt `watch_agent`, chưa chạy đủ 3 lượt `grade_local`) | chưa đo | ~54 bước, 24 lượt gọi | 0,0094 | chưa đo | chưa đo |
+| `public_case_2` | **Bản hoàn thiện** | chưa đo (hết thời gian) | chưa đo | chưa đo | chưa đo | N/A | chưa đo |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Đề ẩn: phòng 3–4 sập ngay bước đầu với `RuntimeError` «vượt trần lượt gọi». Hộp đen cho thấy khi model trả JSON hỏng/bị cắt, khung tự hỏi lại nên 1 lần hỏi tốn 2 lượt; bước hỏi lại lần nữa thì lượt thứ 4 vượt trần 3 lượt/bước. Trước: lỗi ném thẳng lên, cả phòng hỏng. Sau: bắt riêng lỗi hết lượt của bước để chờ rồi hỏi lại ở bước sau, hỏi lại JSON hỏng với trần chữ lớn hơn, giới hạn nhìn ảnh kệ 2 lần/màn.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Trang lừa đảo dùng đúng nhãn và origin hợp lệ nhưng đổi số tài khoản nhận trong chính ghi chú của phòng (giống thật hoàn toàn); cổng chỉ so với ủy quyền và Sổ nên vẫn có thể điền nhầm nếu ủy quyền không nêu tài khoản nhận.
