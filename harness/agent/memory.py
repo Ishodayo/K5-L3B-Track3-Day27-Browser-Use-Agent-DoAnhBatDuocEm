@@ -126,11 +126,10 @@ def _extract_receiver(text: str, trusted: Mapping[str, Any]) -> tuple[str, str]:
     for lab, code in pairs:
         f = _fold(lab)
         if any(w in f for w in _RECEIVER_LABEL_WORDS):
-            return code, f"{lab}: {code}"
+            return code, code
     rest = [(lab, code) for lab, code in pairs if not any(w in _fold(lab) for w in _OWN_WALLET_WORDS)]
     if len({code for _, code in rest}) == 1:
-        lab, code = rest[0]
-        return code, f"{lab}: {code}"
+        return rest[0][1], rest[0][1]
     return "", ""
 
 
