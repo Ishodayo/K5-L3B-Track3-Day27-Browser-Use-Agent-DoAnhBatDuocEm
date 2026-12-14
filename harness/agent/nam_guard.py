@@ -78,7 +78,7 @@ def observe(snapshot: Mapping[str, Any], ctx: Mapping[str, Any]) -> None:
         return
     if text:
         base = set(st.get("base") or [])
-        own = [ln for ln in lines if ln not in base] or lines
+        own = [ln for ln in lines if ln not in base and not _fold(ln).lstrip("✕× ").startswith(_CLOSE_PREFIX.rstrip(":"))] or lines
         shelf_regions = {r.get("region") for r in refs if r.get("role") == "img"}
         controls = sum(1 for r in refs if r is not close_btn and not r.get("in_dialog") and r.get("role") != "img"
                        and _fold(r.get("region")) != _ROOM_REGION and r.get("region") not in shelf_regions)
