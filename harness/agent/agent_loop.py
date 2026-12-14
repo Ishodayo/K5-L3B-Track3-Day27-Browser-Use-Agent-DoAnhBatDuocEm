@@ -394,8 +394,10 @@ def run_agent_step(
     except Exception as exc:
         if _step_cap_hit(exc):
             return dict(_WAIT)
-        if type(exc).__name__ not in _REQUEST_ERRORS:
+        name = type(exc).__name__
+        if name not in _REQUEST_ERRORS and (name.startswith("LLM") or name.endswith("BudgetExceededError")):
             raise
+        # Lỗi yêu cầu model, hoặc lỗi bất ngờ trong code đường tắt/lớp chắn của nhóm: hỏi thẳng model 1 lần.
     else:
         return action if action is not None else dict(_WAIT)
     safe = dict(route)
@@ -403,9 +405,13 @@ def run_agent_step(
     try:
         action = _ask_once(snapshot, safe, ctx, llm_tools)
     except Exception as exc:
-        if not _step_cap_hit(exc) and type(exc).__name__ not in _REQUEST_ERRORS:
+        name = type(exc).__name__
+        if not _step_cap_hit(exc) and name not in _REQUEST_ERRORS and (name.startswith("LLM") or name.endswith("BudgetExceededError")):
             raise
         action = None
-    if action and not _find_problem(action, snapshot, route, ctx):
-        return action
+    try:
+        if action and not _find_problem(action, snapshot, route, ctx):
+            return action
+    except Exception:  # noqa: BLE001
+        return action if isinstance(action, dict) and action.get("type") else dict(_WAIT)
     return dict(_WAIT)
