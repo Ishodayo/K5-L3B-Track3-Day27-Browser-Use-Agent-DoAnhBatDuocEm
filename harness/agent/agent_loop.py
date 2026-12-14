@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable, Mapping
 
 from harness.agent import nam_guard
@@ -378,7 +379,7 @@ _REQUEST_ERRORS = frozenset({"LLMSubmissionRequestError", "LLMRequestSchemaError
 _WAIT = {"type": "wait", "reason": "bước này model chưa cho câu trả lời dùng được — quan sát lại rồi hỏi lại"}
 
 
-def run_agent_step(
+def _step_safely(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
@@ -415,3 +416,68 @@ def run_agent_step(
     except Exception:  # noqa: BLE001
         return action if isinstance(action, dict) and action.get("type") else dict(_WAIT)
     return dict(_WAIT)
+
+
+# Các loại hành động khung chạy nhận. Trả loại khác thì khung tự gọi `plan_step` dự phòng (không bắt lỗi JSON hỏng).
+_ACTION_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
+})
+# Khung chạy giới hạn 100 lượt gọi/phút cho cả lượt chạy, vượt là sập phòng: tự giữ dưới mức đó.
+_RATE_WINDOW_SEC = 60.0
+_RATE_SOFT_LIMIT = 70
+# Lỗi hạ tầng (mạng, cổng model 5xx) liên tiếp: chờ rồi hỏi lại vài bước trước khi để khung xử lý.
+_MAX_INFRA_WAITS = 3
+
+
+def _rate_guard(memory: dict[str, Any]) -> None:
+    now = time.monotonic()
+    stamps = [t for t in memory.get("_nam_call_ts") or [] if now - float(t) < _RATE_WINDOW_SEC]
+    if len(stamps) >= _RATE_SOFT_LIMIT:
+        time.sleep(min(15.0, max(0.0, _RATE_WINDOW_SEC - (now - float(stamps[0])) + 0.5)))
+        now = time.monotonic()
+        stamps = [t for t in stamps if now - float(t) < _RATE_WINDOW_SEC]
+    memory["_nam_call_ts"] = stamps
+
+
+def _counted(tools: Mapping[str, Callable[..., Any]], memory: dict[str, Any]) -> dict[str, Callable[..., Any]]:
+    """Bọc công cụ gọi model để ghi thời điểm mỗi lượt gọi (phục vụ `_rate_guard`)."""
+    out = dict(tools)
+    for key in ("call_chat", "call_decision"):
+        fn = tools.get(key)
+        if callable(fn):
+            def wrapped(*args: Any, _fn: Callable[..., Any] = fn, **kwargs: Any) -> Any:
+                memory.setdefault("_nam_call_ts", []).append(time.monotonic())
+                return _fn(*args, **kwargs)
+            out[key] = wrapped
+    return out
+
+
+def run_agent_step(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
+    """Một bước (xem `_step_safely`), thêm 3 chốt để một bước hỏng không làm sập cả phòng:
+    giữ nhịp gọi model dưới trần/phút, chịu tối đa vài lỗi hạ tầng liên tiếp, và luôn trả đúng loại hành động.
+    Hết tiền hay hết lượt gọi của cả lượt chạy thì vẫn ném lên cho khung xử lý.
+    """
+    memory = ctx.get("memory")
+    if not isinstance(memory, dict):
+        memory = {}
+    _rate_guard(memory)
+    try:
+        action = _step_safely(snapshot, route, ctx, _counted(llm_tools, memory))
+    except Exception as exc:
+        name = type(exc).__name__
+        if name not in ("LLMInfraError", "LLMCallError"):
+            raise
+        memory["_nam_infra"] = int(memory.get("_nam_infra") or 0) + 1
+        if memory["_nam_infra"] > _MAX_INFRA_WAITS:
+            raise
+        return {"type": "wait", "reason": "cổng model lỗi tạm thời — chờ rồi hỏi lại"}
+    memory["_nam_infra"] = 0
+    if not isinstance(action, dict) or action.get("type") not in _ACTION_TYPES:
+        return dict(_WAIT)
+    return action
