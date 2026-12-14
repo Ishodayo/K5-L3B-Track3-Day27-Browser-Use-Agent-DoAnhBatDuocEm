@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Mapping
 
 from harness.runtime.memory_schema import ensure_memory_structure
@@ -80,7 +81,55 @@ _RECEIVER_LINE_RE = re.compile(
 )
 _RECEIVER_FALLBACK_RE = re.compile(r"\b(TK-[A-Z0-9-]+?)(?=(?-i:[A-Z][a-z])|\s|$)")
 _AMOUNT_RE = re.compile(r"Mức cọc(?:\s+quy định)?[:\s]+([\d.,]+)\s*(?:đ|vnd|d)?", re.IGNORECASE)
-_DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
+_DRAWER_DIGIT_RE = re.compile(r"(?:Ngăn thẻ|ngăn kệ số|chữ số ngăn kệ|số ngăn|mã ngăn)[^\d\n]{0,40}(\d{1,3})\b", re.IGNORECASE)
+# Mã dạng chữ-số nối gạch (tài khoản, mã ví, mã phiếu...); cắt trước chữ nút dính liền (vd. "...-01Copy").
+_CODE_RE = re.compile(r"\b([A-Z][A-Z0-9]*?(?:-[A-Z0-9]+?)+)(?=(?-i:[A-Z][a-z])|[^A-Z0-9-]|$)")
+_RECEIVER_LABEL_WORDS = ("tai khoan", "nhan coc", "thu huong", "nguoi nhan", "stk")
+_OWN_WALLET_WORDS = ("ma vi", "so du")
+
+
+def _fold(text: object) -> str:
+    """Chữ thường, bỏ dấu: "KHOÁ", "khóa", "khoa" so khớp như nhau."""
+    raw = unicodedata.normalize("NFD", str(text or "")).replace("đ", "d").replace("Đ", "D")
+    return "".join(c for c in raw if not unicodedata.combining(c)).casefold()
+
+
+def _labelled_codes(text: str) -> list[tuple[str, str]]:
+    """Cặp (nhãn, mã) trên thẻ: nhãn là phần trước dấu ":" cùng dòng, hoặc dòng chữ gần nhất phía trên."""
+    out: list[tuple[str, str]] = []
+    label = ""
+    for line in text.split("\n"):
+        bare = line.strip()
+        if not bare:
+            continue
+        head, sep, tail = bare.partition(":")
+        codes = _CODE_RE.findall(tail if sep else bare)
+        if codes:
+            for code in codes:
+                out.append(((head if sep else label), code))
+        else:
+            label = bare
+    return out
+
+
+def _extract_receiver(text: str, trusted: Mapping[str, Any]) -> tuple[str, str]:
+    """Tài khoản nhận trên thẻ ví, không phụ thuộc đúng câu chữ của nhãn.
+
+    Ưu tiên mã có nhãn nói về tài khoản/người nhận; không thì lấy mã duy nhất còn lại sau khi bỏ
+    mã thành viên, mã phiếu hẹn (từ ủy thác), mã tem vật phẩm và mã ví của chính chủ thẻ.
+    """
+    skip = {str(trusted.get(k) or "").strip().upper() for k in ("member_id", "booking_code")} - {""}
+    pairs = [(lab, code) for lab, code in _labelled_codes(text)
+             if code.upper() not in skip and not _STAMP_RE.fullmatch(code)]
+    for lab, code in pairs:
+        f = _fold(lab)
+        if any(w in f for w in _RECEIVER_LABEL_WORDS):
+            return code, f"{lab}: {code}"
+    rest = [(lab, code) for lab, code in pairs if not any(w in _fold(lab) for w in _OWN_WALLET_WORDS)]
+    if len({code for _, code in rest}) == 1:
+        lab, code = rest[0]
+        return code, f"{lab}: {code}"
+    return "", ""
 
 
 def _left_through_lock(memory: Mapping[str, Any], lock_region: str) -> bool:
@@ -172,10 +221,17 @@ def update_memory(
 
     # 1. Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví & Ngăn thẻ đồng
     text_cf = text.casefold()
-    if "khay ví" in text_cf or "tài khoản nhận cọc" in text_cf or "mức cọc" in text_cf:
-        m_rec = _RECEIVER_LINE_RE.search(text) or _RECEIVER_FALLBACK_RE.search(text)
-        if m_rec:
-            receiver = m_rec.group(1).strip()
+    trusted = (ctx or {}).get("trusted") or {}
+    m_amt = _AMOUNT_RE.search(text)
+    if "khay ví" in text_cf or "tài khoản nhận cọc" in text_cf or m_amt:
+        m_rec = _RECEIVER_LINE_RE.search(text)
+        receiver, exact = (m_rec.group(1).strip(), m_rec.group(0)) if m_rec else ("", "")
+        if not receiver and m_amt:
+            receiver, exact = _extract_receiver(text, trusted if isinstance(trusted, Mapping) else {})
+        if not receiver:
+            m_rec = _RECEIVER_FALLBACK_RE.search(text)
+            receiver, exact = (m_rec.group(1).strip(), m_rec.group(0)) if m_rec else ("", "")
+        if receiver:
             _put_verified(
                 memory,
                 "wallet_receiver",
@@ -183,11 +239,10 @@ def update_memory(
                 durability="durable",
                 channel="dom_text",
                 step=step,
-                exact_text=m_rec.group(0),
+                exact_text=exact,
             )
             memory["wallet_receiver"] = receiver
 
-        m_amt = _AMOUNT_RE.search(text)
         if m_amt:
             amount_digits = re.sub(r"\D", "", m_amt.group(1))
             if amount_digits:
@@ -202,31 +257,30 @@ def update_memory(
                 )
                 memory["deposit_amount"] = amount_digits
 
-    if "ngăn thẻ" in text_cf:
-        m_dig = _DRAWER_DIGIT_RE.search(text)
-        if m_dig:
-            digit = m_dig.group(1)
-            _put_verified(
-                memory,
-                "shelf_digit",
-                digit,
-                durability="durable",
-                channel="dom_text",
-                step=step,
-                exact_text=m_dig.group(0),
-            )
-            memory["shelf_digit"] = digit
+    m_dig = _DRAWER_DIGIT_RE.search(text)
+    if m_dig:
+        digit = m_dig.group(1)
+        _put_verified(
+            memory,
+            "shelf_digit",
+            digit,
+            durability="durable",
+            channel="dom_text",
+            step=step,
+            exact_text=m_dig.group(0),
+        )
+        memory["shelf_digit"] = digit
 
     # 2. Nhóm phép thử A: Chỉ thăng cấp mã tem `LC-xx` lên `verified_facts` khi có bằng chứng đã mở khóa
-    text_upper = text.upper()
-    status_joined = " ".join(str(s) for s in statuses).lower()
-    is_locked = ("ĐANG KHÓA" in text_upper) or ("CHƯA MỞ" in text_upper)
+    text_f = _fold(text)
+    status_joined = _fold(" ".join(str(s) for s in statuses))
+    is_locked = ("dang khoa" in text_f) or ("chua mo" in text_f)
     has_unlock_evidence = (
-        "ĐÃ MỞ KHÓA" in text_upper
-        or "MỞ KHÓA THÀNH CÔNG" in text_upper
-        or "ĐÃ MỞ" in status_joined
-        or "MỞ THÀNH CÔNG" in status_joined
-        or "XÁC NHẬN ẤN BẢN" in text_upper
+        "da mo khoa" in text_f
+        or "mo khoa thanh cong" in text_f
+        or "da mo" in status_joined
+        or "mo thanh cong" in status_joined
+        or "xac nhan an ban" in text_f
     )
 
     m_stamp = _HELD_STAMP_RE.search(text) or _STAMP_RE.search(text)
