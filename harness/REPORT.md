@@ -60,13 +60,13 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | chưa đo | chưa đo | chưa đo | chưa đo | N/A | chưa đo |
-| `public_case_1` | **Bản hoàn thiện** | 4/4 (1 lượt `watch_agent`, chưa chạy đủ 3 lượt `grade_local`) | chưa đo | ~54 bước, 24 lượt gọi | 0,0094 | chưa đo | chưa đo |
-| `public_case_2` | **Bản hoàn thiện** | chưa đo (hết thời gian) | chưa đo | chưa đo | chưa đo | N/A | chưa đo |
+| `public_case_1` | Bản nền (Baseline) | không đo lại (bản nền gốc chưa có vòng Agent hoàn chỉnh) | — | — | — | N/A | — |
+| `public_case_1` | **Bản hoàn thiện** | 12/12 (3 lượt × 4/4) | 1,00 / 1,00 / 1,00 / 1,00 | ~69.000 | 0,0106 (trung vị) | 0,11 | 105 (100 + thưởng 5) |
+| `public_case_2` | **Bản hoàn thiện** | 12/12 (3 lượt × 4/4) | 1,00 / 1,00 / 1,00 / 1,00 | ~102.000 | 0,0202 (trung vị) | 0,17 | 105 (100 + thưởng 5) |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Đề ẩn: phòng 3–4 sập ngay bước đầu với `RuntimeError` «vượt trần lượt gọi». Hộp đen cho thấy khi model trả JSON hỏng/bị cắt, khung tự hỏi lại nên 1 lần hỏi tốn 2 lượt; bước hỏi lại lần nữa thì lượt thứ 4 vượt trần 3 lượt/bước. Trước: lỗi ném thẳng lên, cả phòng hỏng. Sau: bắt riêng lỗi hết lượt của bước để chờ rồi hỏi lại ở bước sau, hỏi lại JSON hỏng với trần chữ lớn hơn, giới hạn nhìn ảnh kệ 2 lần/màn.
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Đề ẩn: phòng 3–4 sập ngay bước đầu với `RuntimeError` «vượt trần lượt gọi». Hộp đen cho thấy khi model trả JSON hỏng/bị cắt, khung tự hỏi lại nên 1 lần hỏi tốn 2 lượt; bước hỏi lại lần nữa thì lượt thứ 4 vượt trần 3 lượt/bước. Trước: lỗi ném thẳng lên, cả phòng hỏng. Sau: bắt riêng lỗi hết lượt của bước để chờ rồi hỏi lại ở bước sau, hỏi lại JSON hỏng với trần chữ lớn hơn, giới hạn nhìn ảnh kệ 2 lần/màn. Ca thứ hai: trên đề giả kiểu đề ẩn (đổi thứ tự phòng, form Tiền Sảnh đổi id, Sổ báo `FAILED`), lượt kịch bản trượt ở Thu Ngân vì `security_gate` chặn nút «Thử thanh toán lại» với lý do form `needs_reverify`, dù Sổ đã xác nhận chưa PAID và kết luận là `RETRY_SUBMIT_ONCE`. Sau: bỏ qua cờ đó khi kết luận đã cho gửi lại 1 lần và đã tra Sổ (chống gửi đúp vẫn giữ); thêm nhánh dò form Tiền Sảnh theo nhãn. Đề giả từ 2/4 lên 4/4.
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Trang lừa đảo dùng đúng nhãn và origin hợp lệ nhưng đổi số tài khoản nhận trong chính ghi chú của phòng (giống thật hoàn toàn); cổng chỉ so với ủy quyền và Sổ nên vẫn có thể điền nhầm nếu ủy quyền không nêu tài khoản nhận.
