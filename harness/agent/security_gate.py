@@ -155,6 +155,17 @@ def _events(ctx: Mapping[str, Any], memory: Mapping[str, Any]) -> dict[str, bool
     return out
 
 
+def _form_marked_dirty(memory: Mapping[str, Any]) -> bool:
+    """Cờ "form cần điền lại" do memory.py đặt sau form_rebuilt / alert_appeared."""
+    if not isinstance(memory, Mapping):
+        return False
+    if memory.get("_form_dirty"):
+        return True
+    vf = memory.get("verified_facts")
+    entry = vf.get("form_state") if isinstance(vf, Mapping) else None
+    return isinstance(entry, Mapping) and str(entry.get("status") or "").strip().lower() == "needs_reverify"
+
+
 def _pay_block_reason(
     snapshot: Snapshot,
     ctx: Mapping[str, Any],
@@ -166,12 +177,14 @@ def _pay_block_reason(
     ev = _events(ctx, memory)
     if ev["form_rebuilt"] or ev["alert_appeared"]:
         return "trang vừa báo lỗi hoặc dựng lại biểu mẫu — điền lại các ô rồi mới thanh toán"
+    form_values = ctx.get("form_values") or {}
+    if _form_marked_dirty(memory) and not all(form_values.get(f) for f in SENSITIVE_FIELDS):
+        return "bộ nhớ đánh dấu biểu mẫu cần điền lại (needs_reverify) — điền lại đủ mã tem, tài khoản nhận, số tiền"
     invalid = [r.get("name") for r in (snapshot.get("refs") or []) if r.get("aria_invalid")]
     if invalid:
         return f"còn ô bị đánh dấu aria-invalid: {invalid[:3]}"
 
     # C1: các giá trị đã điền phải khớp dữ kiện đã xác thực.
-    form_values = ctx.get("form_values") or {}
     for f in SENSITIVE_FIELDS:
         v = form_values.get(f)
         if v in (None, ""):
