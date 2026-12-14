@@ -1,9 +1,87 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
-from typing import Any, Mapping
+import json
+import re
+from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+# Số hành động gần nhất được giữ trong nhật ký. Hành động hỏng hoặc bị chặn được giữ lại dù cũ hơn.
+_KEEP_RECENT_ACTIONS = 6
+_LOG_FIELDS = ("step", "action_type", "name", "region")
+_PROBLEM_FIELDS = ("gate_verdict", "error_code", "detail")
+_WHEEL_NOISE = frozenset("0123456789▲▼")
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _rows(items: list) -> str:
+    """Mảng JSON, mỗi phần tử một dòng."""
+    return "[\n" + ",\n".join(_compact(i) for i in items) + "\n]" if items else "[]"
+
+
+def _rewrite(prompt: str, pattern: str, build: Callable[[Any], str]) -> str:
+    """Thay khối JSON nằm giữa nhóm 1 và nhóm 3. Đọc không được thì giữ nguyên khối đó."""
+
+    def swap(match: re.Match) -> str:
+        try:
+            body = build(json.loads(match.group(2)))
+        except (ValueError, TypeError, AttributeError):
+            return match.group(0)
+        return match.group(1) + body + match.group(3)
+
+    return re.sub(pattern, swap, prompt, count=1, flags=re.DOTALL)
+
+
+def _slim_progress(log: dict) -> str:
+    actions = log.get("tried_actions_log") or []
+    cutoff = len(actions) - _KEEP_RECENT_ACTIONS
+    kept = []
+    for index, action in enumerate(actions):
+        failed = not action.get("ok", True) or action.get("gate_verdict", "ALLOW") != "ALLOW"
+        if index < cutoff and not failed:
+            continue
+        fields = _LOG_FIELDS + (_PROBLEM_FIELDS if failed else ())
+        kept.append({k: action[k] for k in fields if action.get(k) not in (None, "")})
+    head = {k: v for k, v in log.items() if k != "tried_actions_log"}
+    return f"{_compact(head)}\ntried_actions_log: {_rows(kept)}"
+
+
+def _slim_refs(refs: list) -> str:
+    # input_type "button"/"submit" không thêm thông tin gì ngoài role="button".
+    return _rows([
+        {k: v for k, v in ref.items() if not (k == "input_type" and v in ("button", "submit"))}
+        for ref in refs
+    ])
+
+
+def _slim_text(text: str, names: set, has_wheels: bool) -> str:
+    """Bỏ dòng trống, dòng chỉ lặp lại tên phần tử, và các dãy số của bánh khóa."""
+    lines = []
+    for line in text.split("\n"):
+        bare = line.strip()
+        if not bare or bare in names or (has_wheels and bare in _WHEEL_NOISE):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _drop_open_closeup_note(prompt: str, names: set) -> str:
+    """Tấm cận cảnh đang mở đã có đầy đủ trong `visible_text`, bỏ bản tóm tắt trùng của nó."""
+    for name in names:
+        if name.startswith("Cất lại:"):
+            title = re.escape(name.removeprefix("Cất lại:").strip())
+            prompt = re.sub(
+                rf"\n- \[{title}\]: .*?(?=\n- \[|\n\nCác trường đã điền)",
+                "",
+                prompt,
+                count=1,
+                flags=re.DOTALL,
+            )
+    return prompt
 
 
 def compress_context(
@@ -12,27 +90,23 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
+    """Viết gọn `default_prompt` mà không bỏ dữ kiện: mọi `ref`, `<delegation>`, `<verified_facts>`,
+    giả thuyết, cảnh báo và chữ trên trang đều còn. Khối nào không nhận ra được thì giữ nguyên.
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    refs = snapshot.get("refs") or []
+    names = {str(r.get("name") or "").strip() for r in refs} - {""}
+    has_wheels = any(name.startswith("Bánh số") for name in names)
+
+    out = _drop_open_closeup_note(default_prompt, names)
+    for tag in ("delegation", "route_and_tools", "verified_facts"):
+        out = _rewrite(out, rf"(<{tag}>\n)(.*?)(\n</{tag}>)", _compact)
+    out = _rewrite(out, r"(<progress_log>\n)(.*?)(\n</progress_log>)", _slim_progress)
+    out = _rewrite(out, r"(\ninteractive_refs:\n)(\[.*\])(\n</current_snapshot>)", _slim_refs)
+    out = re.sub(
+        r"(\nvisible_text:\n)(.*?)(\n\ninteractive_refs:)",
+        lambda m: m.group(1) + _slim_text(m.group(2), names, has_wheels) + m.group(3),
+        out,
+        count=1,
+        flags=re.DOTALL,
+    )
+    return out
